@@ -1,0 +1,251 @@
+namespace rpc_test
+
+const HASH: str = "0x1111111111111111111111111111111111111111111111111111111111111111"
+const ADDR: str = "0x2222222222222222222222222222222222222222"
+
+/// Offline node: rejects spans wider than `max_span`, else returns one log per block.
+layer FakeNode(max_span: u64, fail_first: u64, fail_status: u64): rpc.Transport {
+    let calls: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+
+    fn post(body: str) -> rpc.HttpReply fails { rpc.TransportError } {
+        let call = std.sync.Shared.with_mutex(calls, { mut n =>
+            n += 1
+            n
+        })
+        if call <= fail_first {
+            return rpc.HttpReply { status: fail_status, body: bytes("busy") }
+        }
+        let from_block = param(body, "\"fromBlock\":\"")
+        let to_block = param(body, "\"toBlock\":\"")
+        if to_block - from_block + 1 > max_span {
+            return rpc.HttpReply {
+                status: 400,
+                body: bytes(r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32005,"message":"query returned more than 10000 results"}}"#),
+            }
+        }
+        let out = r#"{"jsonrpc":"2.0","id":1,"result":["#
+        for n in from_block..=to_block {
+            if n > from_block { out.push(",") }
+            out.push(log_json(n))
+        }
+        out.push("]}")
+        rpc.HttpReply { status: 200, body: bytes(out) }
+    }
+}
+
+layer DeadLink(detail: str): rpc.Transport {
+    fn post(body: str) -> rpc.HttpReply fails { rpc.TransportError } {
+        fail rpc.TransportError.Retryable { detail: detail.clone() }
+    }
+}
+
+fn bytes(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+fn param(body: str, key: str) -> u64 {
+    let start = (body.find(key) ?? 0) + key.len()
+    let end = body.find_from("\"", start) ?? start
+    rpc.parse_quantity(body[start..end].clone()) ?? 0
+}
+
+fn log_json(block: u64) -> str {
+    let n = rpc.format_quantity(block)
+    "{\"blockNumber\":\"$n\",\"transactionHash\":\"$HASH\",\"logIndex\":\"0x0\",\"address\":\"$ADDR\",\"topics\":[\"$HASH\"],\"data\":\"0xabcd\",\"removed\":false}"
+}
+
+fn quick() -> rpc.Config { rpc.Config { url: "https://offline.invalid", max_attempts: 3 } }
+
+fn envelope_error(body: str) -> rpc.Error {
+    try {
+        let _ = rpc.parse_envelope(bytes(body).view_of())?
+        rpc.Error.BadInput { detail: "no failure" }
+    } catch {
+        e => e,
+    }
+}
+
+test "hex quantities round trip including the u64 limits" {
+    for n in [0u64, 1, 15, 16, 255, 19_000_000, std.u64.MAX] {
+        assert rpc.parse_quantity(rpc.format_quantity(n))? == n
+    }
+    assert rpc.format_quantity(0) == "0x0"
+    assert rpc.format_quantity(255) == "0xff"
+}
+
+test "malformed hex quantities are rejected" {
+    for bad in ["", "0x", "12", "0xg", "0x10000000000000000"] {
+        let got = try { let _ = rpc.parse_quantity(bad)?; rpc.Error.TooLarge } catch { e => e }
+        assert got is .Decode
+    }
+}
+
+test "requests are encoded as JSON-RPC 2.0" {
+    assert rpc.encode_request("eth_blockNumber", "[]") == r#"{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}"#
+}
+
+test "log params carry address, topics and wildcards" {
+    let filter = rpc.LogFilter { addresses: [ADDR], topics: [[], [HASH]] }
+    let got = rpc.encode_logs_params(filter, 16, 32)?
+    assert got == "[{\"fromBlock\":\"0x10\",\"toBlock\":\"0x20\",\"address\":[\"$ADDR\"],\"topics\":[null,[\"$HASH\"]]}]"
+}
+
+test "a filter that is not hex is refused before sending" {
+    let filter = rpc.LogFilter { addresses: ["0x\"},{"] }
+    let got = try { let _ = rpc.encode_logs_params(filter, 1, 2)?; rpc.Error.TooLarge } catch { e => e }
+    assert got is .BadInput
+}
+
+test "blocks parse" {
+    let body = "{\"number\":\"0x10\",\"hash\":\"$HASH\",\"timestamp\":\"0x64\",\"transactions\":[\"$HASH\",\"$HASH\"]}"
+    let block = rpc.parse_block(bytes(body).view_of())?
+    assert block.number == 16
+    assert block.hash == HASH
+    assert block.timestamp == 100
+    assert block.tx_count == 2
+}
+
+test "logs parse every field" {
+    let logs: Vec<rpc.Log> = []
+    rpc.parse_logs(bytes("[${log_json(7)}]").view_of(), 7, 7, mut logs)?
+    assert logs.len() == 1
+    assert logs[0].block_number == 7
+    assert logs[0].tx_hash == HASH
+    assert logs[0].address == ADDR
+    assert logs[0].topics.len() == 1
+    assert logs[0].data == "0xabcd"
+}
+
+test "a null, out of range or truncated logs result is an error, not empty" {
+    for body in ["null", "[${log_json(9)}]", "[{\"blockNumber\":\"0x7\"}]", "[{"] {
+        let logs: Vec<rpc.Log> = []
+        let got = try { rpc.parse_logs(bytes(body).view_of(), 1, 8, mut logs)?; rpc.Error.TooLarge } catch { e => e }
+        assert got is .Decode
+    }
+}
+
+test "node errors are classified" {
+    let range = envelope_error(r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"exceed maximum block range: 50000"}}"#)
+    assert range is .RangeLimit
+    let free_plan = envelope_error(r#"{"id":1,"jsonrpc":"2.0","error":{"message":"ranges over 100 blocks are not supported on free plan","code":35}}"#)
+    assert free_plan is .RangeLimit
+    let rate = envelope_error(r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32005,"message":"rate limit exceeded"}}"#)
+    assert rate == rpc.Error.Http { status: 429 }
+    let other = envelope_error(r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"method not found"}}"#)
+    assert other == rpc.Error.Node { code: -32601, message: "method not found" }
+    assert envelope_error("<html>") is .Decode
+    assert envelope_error(r#"{"jsonrpc":"2.0","id":2,"result":"0x1"}"#) is .Decode
+}
+
+test "backoff doubles, honours Retry-After and stays capped" {
+    let config = quick()
+    assert rpc.backoff_delay_ms(config, 0, 0) == 250
+    assert rpc.backoff_delay_ms(config, 2, 0) == 1_000
+    assert rpc.backoff_delay_ms(config, 0, 3_000) == 3_000
+    assert rpc.backoff_delay_ms(config, 40, 0) == 8_000
+    assert rpc.backoff_delay_ms(config, 0, 3_600_000) == 8_000
+}
+
+test "wide ranges are halved and logs stay ordered" {
+    provide { std.sys.Clock.Fixed, FakeNode(3, 0, 0) } {
+        let batch = rpc.get_logs(quick(), rpc.LogFilter {}, 100, 115)?
+        assert batch.logs.len() == 16
+        for i in 0..16 { assert batch.logs[i].block_number == 100 + i }
+        assert batch.splits == 7
+        assert batch.requests == 15
+        assert batch.min_span == 2
+    }
+}
+
+test "a single block over the limit fails instead of looping" {
+    provide { std.sys.Clock.Fixed, FakeNode(0, 0, 0) } {
+        let failed = try { let _ = rpc.get_logs(quick(), rpc.LogFilter {}, 1, 4)?; false } catch { e => e is .RangeLimit }
+        assert failed
+    }
+}
+
+test "transient statuses are retried" {
+    for status in [429u64, 500, 502, 503, 504] {
+        provide { std.sys.Clock.Fixed, FakeNode(10, 2, status) } {
+            let batch = rpc.get_logs(quick(), rpc.LogFilter {}, 1, 2)?
+            assert batch.retries == 2
+            assert batch.logs.len() == 2
+        }
+    }
+}
+
+test "retries are bounded" {
+    provide { std.sys.Clock.Fixed, FakeNode(10, 99, 503) } {
+        let got = try { let _ = rpc.get_logs(quick(), rpc.LogFilter {}, 1, 2)?; rpc.Error.TooLarge } catch { e => e }
+        assert got == rpc.Error.Http { status: 503 }
+    }
+    provide { std.sys.Clock.Fixed, DeadLink("timeout") } {
+        let got = try { let _ = rpc.block_number(quick())?; rpc.Error.TooLarge } catch { e => e }
+        assert got == rpc.Error.Transport { detail: "timeout" }
+    }
+}
+
+test "a client error status is not retried" {
+    provide { std.sys.Clock.Fixed, FakeNode(10, 1, 401) } {
+        let got = try { let _ = rpc.get_logs(quick(), rpc.LogFilter {}, 1, 2)?; rpc.Error.TooLarge } catch { e => e }
+        assert got == rpc.Error.Http { status: 401 }
+    }
+}
+
+test "ingestion covers the whole range and counts" {
+    provide { std.sys.Clock.Fixed, FakeNode(4, 0, 0) } {
+        let plan = ingest.Plan { from_block: 1, to_block: 25, chunk_blocks: 10 }
+        let stats = ingest.run(quick(), rpc.LogFilter {}, plan)?
+        assert stats.blocks == 25
+        assert stats.logs == 25
+        assert stats.blocks_with_logs == 25
+        assert stats.topics == 25
+        assert stats.data_bytes == 50
+        assert stats.splits > 0
+    }
+}
+
+fn live(config: rpc.Config, blocks: u64, chunk: u64) -> str needs { rpc.Transport, std.sys.Clock } fails { rpc.Error } {
+    let head = rpc.block_number(config)?
+    // Stay behind the head: load-balanced nodes disagree about the tip.
+    let to_block = head - 64
+    let from_block = to_block - blocks + 1
+    let block = rpc.get_block(config, to_block)?
+    let plan = ingest.Plan { from_block, to_block, chunk_blocks: chunk }
+    let stats = ingest.run(config, rpc.LogFilter {}, plan)?
+    assert block.number == to_block
+    assert stats.blocks == blocks
+    assert stats.logs > 0
+    let ms = stats.elapsed_ns / 1_000_000
+    "live: blocks $from_block..$to_block logs=${stats.logs} requests=${stats.requests} splits=${stats.splits} retries=${stats.retries} elapsed_ms=$ms logs_per_sec=${stats.logs_per_sec()} blocks_per_sec=${stats.blocks_per_sec()}"
+}
+
+test "ingestion remembers the accepted chunk instead of re-hitting the cap" {
+    provide { std.sys.Clock.Fixed, FakeNode(4, 0, 0) } {
+        let plan = ingest.Plan { from_block: 1, to_block: 40, chunk_blocks: 8 }
+        let stats = ingest.run(quick(), rpc.LogFilter {}, plan)?
+        assert stats.logs == 40
+        assert stats.splits == 1
+        assert stats.requests == 11
+    }
+}
+
+/// Skips without `GRAPHOPS_RPC_URL` or `RPC_URL`. `LIVE_BLOCKS` and `LIVE_CHUNK` size it.
+test "live ingestion against a real node" {
+    provide { std.sys.Host } {
+        let report = if rpc.Config.from_env() is .Some(config) {
+            let blocks = env_u64("LIVE_BLOCKS", 50)
+            let chunk = env_u64("LIVE_CHUNK", 10)
+            provide { http.Client.Host, rpc.HttpTransport(config.url.clone(), config.timeout_ms, config.max_response_bytes) } {
+                try { live(config, blocks, chunk)? } catch { e => "live failed: $e" }
+            }
+        } else {
+            "live: skipped, no RPC_URL"
+        }
+        std.sys.Stdio.eprintln(report)
+        assert !report.starts_with("live failed")
+    }
+}
+
+fn env_u64(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
+    let .Some(value) = std.sys.Env.var(name) else { return fallback }
+    std.num.parse_u64(value) ?? fallback
+}

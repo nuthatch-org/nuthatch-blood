@@ -1,0 +1,76 @@
+/// Block-range log ingestion over `rpc.get_logs`.
+namespace ingest
+
+const CLEAN_BEFORE_GROWING: u64 = 8
+
+@derive(Copy)
+pub struct Plan {
+    pub from_block: u64
+    pub to_block: u64
+    pub chunk_blocks: u64 = 100
+}
+
+pub struct Stats {
+    pub blocks: u64 = 0
+    pub logs: u64 = 0
+    pub blocks_with_logs: u64 = 0
+    pub topics: u64 = 0
+    pub data_bytes: u64 = 0
+    pub requests: u64 = 0
+    pub retries: u64 = 0
+    pub splits: u64 = 0
+    pub elapsed_ns: u64 = 0
+}
+
+pub fn per_second(count: u64, elapsed_ns: u64) -> u64 {
+    if elapsed_ns == 0 { return 0 }
+    (count.to_f64() * 1_000_000_000.0 / elapsed_ns.to_f64()).to_u64()
+}
+
+pub fn Stats.logs_per_sec(s: Stats) -> u64 { per_second(s.logs, s.elapsed_ns) }
+
+pub fn Stats.blocks_per_sec(s: Stats) -> u64 { per_second(s.blocks, s.elapsed_ns) }
+
+/// Walks the plan in chunks. The chunk shrinks to what the node accepted, and only grows again
+/// after a run of clean chunks so a hard cap is not re-hit every other request.
+pub fn run(config: rpc.Config, filter: rpc.LogFilter, plan: Plan) -> Stats needs { rpc.Transport, std.sys.Clock } fails { rpc.Error } {
+    if plan.from_block > plan.to_block || plan.chunk_blocks == 0 {
+        fail rpc.Error.BadInput { detail: "bad ingest plan" }
+    }
+    let stats = Stats {}
+    let chunk = plan.chunk_blocks
+    let clean: u64 = 0
+    let next = plan.from_block
+    let last_block: Option<u64> = .None
+    let started = std.sys.Clock.now()
+    loop {
+        let end = if plan.to_block - next < chunk { plan.to_block } else { next + chunk - 1 }
+        let batch = rpc.get_logs(config, filter, next, end)?
+        stats.blocks += end - next + 1
+        stats.logs += batch.logs.len()
+        stats.requests += batch.requests
+        stats.retries += batch.retries
+        stats.splits += batch.splits
+        for i in 0..batch.logs.len() {
+            let number = batch.logs[i].block_number
+            if !(last_block is .Some(seen) && seen == number) { stats.blocks_with_logs += 1 }
+            last_block = .Some(number)
+            stats.topics += batch.logs[i].topics.len()
+            stats.data_bytes += (batch.logs[i].data.len() - 2) / 2
+        }
+        if batch.splits > 0 {
+            chunk = batch.min_span
+            clean = 0
+        } else if chunk < plan.chunk_blocks {
+            clean += 1
+            if clean == CLEAN_BEFORE_GROWING {
+                chunk = if chunk > plan.chunk_blocks / 2 { plan.chunk_blocks } else { chunk * 2 }
+                clean = 0
+            }
+        }
+        if end == plan.to_block { break }
+        next = end + 1
+    }
+    stats.elapsed_ns = std.sys.Clock.now() - started
+    stats
+}
