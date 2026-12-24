@@ -1,0 +1,219 @@
+/// Command line: `blood run -- <command> [flags]`.
+namespace app
+
+pub const USAGE: str = "usage:
+  blood run -- head [--rpc <url>]
+  blood run -- sync [--rpc <url>] --address <0x...> --event <transfer|swap|orderfilled>
+                    --from <block> --to <block> --out <path>
+                    [--format jsonl|csv|sqlite] [--chunk <blocks>]
+--rpc defaults to GRAPHOPS_RPC_URL, then RPC_URL."
+
+@derive(std.Eq, std.Show)
+pub enum UsageError {
+    Bad { detail: str },
+}
+
+pub struct SyncArgs {
+    pub rpc: Option<str>
+    pub address: str
+    pub kind: storage.Kind
+    pub from_block: u64
+    pub to_block: u64
+    pub out: str
+    pub format: storage.Format
+    pub chunk_blocks: u64
+}
+
+pub enum Command {
+    Help,
+    Head { rpc: Option<str> },
+    Sync(SyncArgs),
+}
+
+@derive(Copy)
+pub struct Report {
+    pub blocks: u64
+    pub logs: u64
+    pub rows: u64
+    /// Logs that matched the filter but not the event's shape.
+    pub skipped: u64
+    pub elapsed_ns: u64
+}
+
+pub fn Report.summary(r: Report) -> str {
+    let ms = r.elapsed_ns / 1_000_000
+    let rate = ingest.per_second(r.rows, r.elapsed_ns)
+    "blocks=${r.blocks} logs=${r.logs} rows=${r.rows} skipped=${r.skipped} elapsed_ms=$ms rows_per_sec=$rate"
+}
+
+pub fn parse_args(args: [str]) -> Command fails { UsageError } {
+    if args.len() == 0 { fail UsageError.Bad { detail: "missing command" } }
+    let command = args[0].clone()
+    if command == "help" || command == "--help" || command == "-h" { return Command.Help }
+    if command != "head" && command != "sync" {
+        fail UsageError.Bad { detail: "unknown command" }
+    }
+    let allowed: Vec<str> = if command == "head" {
+        ["--rpc"]
+    } else {
+        ["--rpc", "--address", "--event", "--from", "--to", "--out", "--format", "--chunk"]
+    }
+    let flags: Map<str, str> = Map.new()
+    let i: u64 = 1
+    while i < args.len() {
+        let name = args[i].clone()
+        // Never echo the argument itself: a misplaced RPC URL would leak its key.
+        if !allowed.contains(name) { fail UsageError.Bad { detail: "unknown argument at position $i" } }
+        if i + 1 >= args.len() { fail UsageError.Bad { detail: "$name needs a value" } }
+        if flags.contains(name) { fail UsageError.Bad { detail: "$name given twice" } }
+        flags.insert(name, args[i + 1].clone())
+        i += 2
+    }
+    let url = flags.lookup("--rpc")
+    if command == "head" { return Command.Head { rpc: url } }
+
+    let address = required(flags, "--address")?
+    if !address.starts_with("0x") || (try evm.Address.from_hex(address)).is_err() { fail UsageError.Bad { detail: "--address must be 0x and 40 hex digits" } }
+    let event = required(flags, "--event")?
+    let kind = if event == "transfer" {
+        storage.Kind.Transfer
+    } else if event == "swap" {
+        storage.Kind.Swap
+    } else if event == "orderfilled" {
+        storage.Kind.OrderFilled
+    } else {
+        fail UsageError.Bad { detail: "--event must be transfer, swap or orderfilled" }
+    }
+    let chosen = flags.lookup("--format") ?? "jsonl"
+    let format = if chosen == "jsonl" {
+        storage.Format.Jsonl
+    } else if chosen == "csv" {
+        storage.Format.Csv
+    } else if chosen == "sqlite" {
+        storage.Format.Sqlite
+    } else {
+        fail UsageError.Bad { detail: "--format must be jsonl, csv or sqlite" }
+    }
+    let from_block = number("--from", required(flags, "--from")?)?
+    let to_block = number("--to", required(flags, "--to")?)?
+    if from_block > to_block { fail UsageError.Bad { detail: "--from is after --to" } }
+    let chunk_blocks = if flags.lookup("--chunk") is .Some(text) { number("--chunk", text)? } else { 100 }
+    if chunk_blocks == 0 { fail UsageError.Bad { detail: "--chunk must be positive" } }
+    Command.Sync(SyncArgs {
+        rpc: url,
+        address,
+        kind,
+        from_block,
+        to_block,
+        out: required(flags, "--out")?,
+        format,
+        chunk_blocks,
+    })
+}
+
+priv fn required(flags: Map<str, str>, name: str) -> str fails { UsageError } {
+    let .Some(value) = flags.lookup(name) else { fail UsageError.Bad { detail: "$name is required" } }
+    value
+}
+
+priv fn number(name: str, text: str) -> u64 fails { UsageError } {
+    try {
+        std.num.parse_u64(text)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail UsageError.Bad { detail: "$name must be a decimal block count or number" },
+    }
+}
+
+/// Fetches, decodes and then writes once, so a failed fetch leaves no partial output.
+pub fn sync(config: rpc.Config, args: SyncArgs) -> Report needs { rpc.Transport, std.sys.Clock, std.sys.Fs } fails { rpc.Error, storage.Error } {
+    let started = std.sys.Clock.now()
+    let filter = rpc.LogFilter { addresses: [args.address.clone()], topics: [args.kind.topic0()] }
+    let walker = ingest.Walker.new(ingest.Plan {
+        from_block: args.from_block,
+        to_block: args.to_block,
+        chunk_blocks: args.chunk_blocks,
+    })?
+    let rows: Vec<storage.Row> = []
+    let blocks: u64 = 0
+    let logs: u64 = 0
+    let skipped: u64 = 0
+    while !walker.done {
+        let step = walker.step(config, filter)?
+        blocks += step.blocks
+        logs += step.batch.logs.len()
+        for i in 0..step.batch.logs.len() {
+            if storage.decode_row(args.kind, step.batch.logs[i]) is .Some(row) {
+                rows.push(row.clone())
+            } else {
+                skipped += 1
+            }
+        }
+    }
+    storage.write(args.out, args.format, args.kind, rows.view_of())?
+    Report { blocks, logs, rows: rows.len(), skipped, elapsed_ns: std.sys.Clock.now() - started }
+}
+
+priv fn endpoint(flag: Option<str>) -> rpc.Config needs { std.sys.Env } fails { UsageError } {
+    if flag is .Some(url) { return rpc.Config.new(url) }
+    let .Some(config) = rpc.Config.from_env() else {
+        fail UsageError.Bad { detail: "--rpc is required when GRAPHOPS_RPC_URL and RPC_URL are unset" }
+    }
+    config
+}
+
+priv fn print_line(text: str) needs { std.sys.Stdio } {
+    let line = "$text\n"
+    std.sys.Stdio.write_out(std.bytes.of_str(line).view_of()) ?? ()
+}
+
+priv fn run_command(command: Command) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client } fails { UsageError, rpc.Error, storage.Error } {
+    match command {
+        .Help => print_line(USAGE),
+        .Head { rpc: flag } => {
+            let config = endpoint(flag)?
+            provide { rpc.HttpTransport(config.url.clone(), config.timeout_ms, config.max_response_bytes) } {
+                let head = rpc.block_number(config)?
+                print_line("$head")
+            }
+        },
+        .Sync(args) => {
+            let config = endpoint(args.rpc)?
+            provide { rpc.HttpTransport(config.url.clone(), config.timeout_ms, config.max_response_bytes) } {
+                let report = sync(config, args)?
+                print_line(report.summary())
+            }
+        },
+    }
+}
+
+priv fn report_failure(text: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("error: $text")
+    1
+}
+
+/// Exit status: 0 done, 1 failed, 2 bad usage.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        provide { http.Client.Host } {
+            let argv = std.os.args()
+            try {
+                run_command(parse_args(argv.view_of())?)?
+                0
+            } catch {
+                UsageError.Bad { detail } => {
+                    std.sys.Stdio.eprintln("error: $detail\n$USAGE")
+                    2
+                },
+                rpc.Error.Transport { detail } => report_failure("rpc transport: $detail"),
+                rpc.Error.Http { status } => report_failure("rpc http status $status"),
+                rpc.Error.Node { code, message } => report_failure("rpc node error $code: $message"),
+                rpc.Error.RangeLimit { message } => report_failure("rpc range limit on a single block: $message"),
+                rpc.Error.TooLarge => report_failure("rpc response too large"),
+                rpc.Error.Decode { detail } => report_failure("rpc decode: $detail"),
+                rpc.Error.BadInput { detail } => report_failure("bad input: $detail"),
+                storage.Error.Io { detail } => report_failure("write failed: $detail"),
+                storage.Error.Sqlite { detail } => report_failure("sqlite: $detail"),
+            }
+        }
+    }
+}

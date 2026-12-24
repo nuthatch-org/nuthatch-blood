@@ -31,45 +31,67 @@ pub fn Stats.logs_per_sec(s: Stats) -> u64 { per_second(s.logs, s.elapsed_ns) }
 
 pub fn Stats.blocks_per_sec(s: Stats) -> u64 { per_second(s.blocks, s.elapsed_ns) }
 
+pub struct Step {
+    pub blocks: u64
+    pub batch: rpc.LogBatch
+}
+
 /// Walks the plan in chunks. The chunk shrinks to what the node accepted, and only grows again
 /// after a run of clean chunks so a hard cap is not re-hit every other request.
-pub fn run(config: rpc.Config, filter: rpc.LogFilter, plan: Plan) -> Stats needs { rpc.Transport, std.sys.Clock } fails { rpc.Error } {
+@derive(Copy)
+pub struct Walker {
+    pub plan: Plan
+    pub next: u64
+    pub chunk: u64
+    pub clean: u64 = 0
+    pub done: bool = false
+}
+
+pub fn Walker.new(plan: Plan) -> Walker fails { rpc.Error } {
     if plan.from_block > plan.to_block || plan.chunk_blocks == 0 {
         fail rpc.Error.BadInput { detail: "bad ingest plan" }
     }
+    Walker { plan, next: plan.from_block, chunk: plan.chunk_blocks }
+}
+
+/// Fetches the next chunk. Call only while `done` is false.
+pub fn Walker.step(mut w: Walker, config: rpc.Config, filter: rpc.LogFilter) -> Step needs { rpc.Transport, std.sys.Clock } fails { rpc.Error } {
+    let end = if w.plan.to_block - w.next < w.chunk { w.plan.to_block } else { w.next + w.chunk - 1 }
+    let batch = rpc.get_logs(config, filter, w.next, end)?
+    let blocks = end - w.next + 1
+    if batch.splits > 0 {
+        w.chunk = batch.min_span
+        w.clean = 0
+    } else if w.chunk < w.plan.chunk_blocks {
+        w.clean += 1
+        if w.clean == CLEAN_BEFORE_GROWING {
+            w.chunk = if w.chunk > w.plan.chunk_blocks / 2 { w.plan.chunk_blocks } else { w.chunk * 2 }
+            w.clean = 0
+        }
+    }
+    if end == w.plan.to_block { w.done = true } else { w.next = end + 1 }
+    Step { blocks, batch }
+}
+
+pub fn run(config: rpc.Config, filter: rpc.LogFilter, plan: Plan) -> Stats needs { rpc.Transport, std.sys.Clock } fails { rpc.Error } {
+    let walker = Walker.new(plan)?
     let stats = Stats {}
-    let chunk = plan.chunk_blocks
-    let clean: u64 = 0
-    let next = plan.from_block
     let last_block: Option<u64> = .None
     let started = std.sys.Clock.now()
-    loop {
-        let end = if plan.to_block - next < chunk { plan.to_block } else { next + chunk - 1 }
-        let batch = rpc.get_logs(config, filter, next, end)?
-        stats.blocks += end - next + 1
-        stats.logs += batch.logs.len()
-        stats.requests += batch.requests
-        stats.retries += batch.retries
-        stats.splits += batch.splits
-        for i in 0..batch.logs.len() {
-            let number = batch.logs[i].block_number
+    while !walker.done {
+        let step = walker.step(config, filter)?
+        stats.blocks += step.blocks
+        stats.logs += step.batch.logs.len()
+        stats.requests += step.batch.requests
+        stats.retries += step.batch.retries
+        stats.splits += step.batch.splits
+        for i in 0..step.batch.logs.len() {
+            let number = step.batch.logs[i].block_number
             if !(last_block is .Some(seen) && seen == number) { stats.blocks_with_logs += 1 }
             last_block = .Some(number)
-            stats.topics += batch.logs[i].topics.len()
-            stats.data_bytes += (batch.logs[i].data.len() - 2) / 2
+            stats.topics += step.batch.logs[i].topics.len()
+            stats.data_bytes += (step.batch.logs[i].data.len() - 2) / 2
         }
-        if batch.splits > 0 {
-            chunk = batch.min_span
-            clean = 0
-        } else if chunk < plan.chunk_blocks {
-            clean += 1
-            if clean == CLEAN_BEFORE_GROWING {
-                chunk = if chunk > plan.chunk_blocks / 2 { plan.chunk_blocks } else { chunk * 2 }
-                clean = 0
-            }
-        }
-        if end == plan.to_block { break }
-        next = end + 1
     }
     stats.elapsed_ns = std.sys.Clock.now() - started
     stats

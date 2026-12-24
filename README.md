@@ -10,6 +10,22 @@ Rust `nuthatch-org/nuthatch` (`main`) stays live and maintained for production u
 - **Milestone 2:** JSON-RPC client, block/log ingestion pipeline, reorg handling, and checkpointing.
 - **Milestone 3:** Local storage integration (`burrmill` / `burrmill-blood`), CLI (`init`, `dev`, `sql`, `mcp`), and end-to-end parity tests.
 
+## Usage
+
+```sh
+blood run -- head --rpc <url>
+blood run -- sync --rpc <url> --address <0x...> --event <transfer|swap|orderfilled> \
+  --from <block> --to <block> --out <path> [--format jsonl|csv|sqlite] [--chunk <blocks>]
+```
+
+`--rpc` defaults to `GRAPHOPS_RPC_URL`, then `RPC_URL`; prefer those for URLs that carry a key.
+
+- `transfer` is ERC-20 `Transfer`, `swap` is Uniswap V3 `Swap`, `orderfilled` is Polymarket CTF Exchange V1 and V2.
+- Logs with the right topic0 but another shape (for example ERC-721 transfers) are counted as `skipped`.
+- Rows are held in memory and written once at the end, so size the block range to fit.
+- JSONL and CSV replace the output file. SQLite upserts into one table per event, keyed by `(block_number, log_index)`: use one database file per chain.
+- This is an MVP store. `burrmill` integration is not done.
+
 ## Verification
 
 See [verify.md](verify.md) for the exact commands and expected results required before opening or merging any PR.

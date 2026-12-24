@@ -15,12 +15,21 @@ pub const UNISWAP_V3_SWAP_TOPIC0: B256 = B256 { bytes: [
     0xd8, 0x00, 0x4e, 0x11, 0x5f, 0xbc, 0xca, 0x67,
 ] }
 /// keccak256 of `OrderFilled(bytes32,address,address,uint256,uint256,uint256,uint256,uint256)`.
-/// This is CTF Exchange V1; V2 has another signature and is rejected as unknown.
+/// This is CTF Exchange V1.
 pub const ORDER_FILLED_TOPIC0: B256 = B256 { bytes: [
     0xd0, 0xa0, 0x8e, 0x8c, 0x49, 0x3f, 0x9c, 0x94,
     0xf2, 0x93, 0x11, 0x60, 0x4c, 0x9d, 0xe1, 0xb4,
     0xe8, 0xc8, 0xd4, 0xc0, 0x6b, 0xd0, 0xc7, 0x89,
     0xaf, 0x57, 0xf2, 0xd6, 0x5b, 0xfe, 0xc0, 0xf6,
+] }
+
+/// keccak256 of `OrderFilled(bytes32,address,address,uint8,uint256,uint256,uint256,uint256,bytes32,bytes32)`.
+/// This is CTF Exchange V2.
+pub const ORDER_FILLED_V2_TOPIC0: B256 = B256 { bytes: [
+    0xd5, 0x43, 0xad, 0xfd, 0x94, 0x57, 0x73, 0xf1,
+    0xa6, 0x2f, 0x74, 0xf0, 0xee, 0x55, 0xa5, 0xe3,
+    0xb9, 0xb1, 0xa2, 0x82, 0x62, 0x98, 0x0b, 0xa9,
+    0x0b, 0x1a, 0x89, 0xf2, 0xea, 0x84, 0xd8, 0xee,
 ] }
 
 pub enum AbiError {
@@ -58,10 +67,25 @@ pub struct OrderFilled {
     fee: U256,
 }
 
+@derive(Eq)
+pub struct OrderFilledV2 {
+    order_hash: B256,
+    maker: Address,
+    taker: Address,
+    side: u8,
+    token_id: U256,
+    maker_amount_filled: U256,
+    taker_amount_filled: U256,
+    fee: U256,
+    builder: B256,
+    metadata: B256,
+}
+
 pub enum Event {
     Transfer(Transfer),
     UniswapV3Swap(UniswapV3Swap),
     OrderFilled(OrderFilled),
+    OrderFilledV2(OrderFilledV2),
 }
 
 pub fn decode_transfer(log: Log) -> Transfer fails { AbiError } {
@@ -104,6 +128,25 @@ pub fn decode_order_filled(log: Log) -> OrderFilled fails { AbiError } {
     }
 }
 
+pub fn decode_order_filled_v2(log: Log) -> OrderFilledV2 fails { AbiError } {
+    check_shape(log, ORDER_FILLED_V2_TOPIC0, 4, 7)?
+    for i in 0..31u64 {
+        if log.data[i] != 0 { fail AbiError.DirtyWord { field: "side" } }
+    }
+    OrderFilledV2 {
+        order_hash: log.topics[1],
+        maker: address_word(log.topics[2].bytes, 0, "maker")?,
+        taker: address_word(log.topics[3].bytes, 0, "taker")?,
+        side: log.data[31],
+        token_id: U256.from_word(log.data, 32),
+        maker_amount_filled: U256.from_word(log.data, 64),
+        taker_amount_filled: U256.from_word(log.data, 96),
+        fee: U256.from_word(log.data, 128),
+        builder: b256_word(log.data, 160),
+        metadata: b256_word(log.data, 192),
+    }
+}
+
 /// Dispatches on topic0.
 pub fn decode_log(log: Log) -> Event fails { AbiError } {
     if log.topics.len() == 0 { fail AbiError.WrongTopic0 }
@@ -114,6 +157,8 @@ pub fn decode_log(log: Log) -> Event fails { AbiError } {
         Event.UniswapV3Swap(decode_uniswap_v3_swap(log)?)
     } else if t == ORDER_FILLED_TOPIC0 {
         Event.OrderFilled(decode_order_filled(log)?)
+    } else if t == ORDER_FILLED_V2_TOPIC0 {
+        Event.OrderFilledV2(decode_order_filled_v2(log)?)
     } else {
         fail AbiError.WrongTopic0
     }
@@ -136,6 +181,12 @@ fn check_shape(log: Log, topic0: B256, topics: u64, words: u64) -> () fails { Ab
     if log.data.len() != words * 32 {
         fail AbiError.WrongDataLength { expected: words * 32, got: log.data.len() }
     }
+}
+
+fn b256_word(d: [u8], at: u64) -> B256 {
+    let bytes: [u8; 32] = [0; 32]
+    for i in 0..32u64 { bytes[i] = d[at + i] }
+    B256 { bytes }
 }
 
 fn address_word(word: [u8], at: u64, field: str) -> Address fails { AbiError } {

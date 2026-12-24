@@ -1,0 +1,247 @@
+/// Decoded rows and their JSONL, CSV and SQLite forms.
+namespace storage
+
+@derive(Copy, std.Eq)
+pub enum Kind { Transfer, Swap, OrderFilled }
+
+@derive(Copy, std.Eq)
+pub enum Format { Jsonl, Csv, Sqlite }
+
+@derive(std.Eq, std.Show)
+pub enum Error {
+    Io { detail: str },
+    Sqlite { detail: str },
+}
+
+pub struct Row {
+    pub block_number: u64
+    pub tx_hash: str
+    pub log_index: u64
+    pub address: evm.Address
+    pub event: evm.Event
+}
+
+pub enum Cell {
+    Int(i64),
+    Text(str),
+    Null,
+}
+
+pub fn Kind.table(k: Kind) -> str {
+    match k {
+        .Transfer => "transfer",
+        .Swap => "swap",
+        .OrderFilled => "orderfilled",
+    }
+}
+
+/// The topic0 values to request. `orderfilled` covers both exchange versions.
+pub fn Kind.topic0(k: Kind) -> Vec<str> {
+    match k {
+        .Transfer => [evm.TRANSFER_TOPIC0.to_hex()],
+        .Swap => [evm.UNISWAP_V3_SWAP_TOPIC0.to_hex()],
+        .OrderFilled => [evm.ORDER_FILLED_TOPIC0.to_hex(), evm.ORDER_FILLED_V2_TOPIC0.to_hex()],
+    }
+}
+
+pub fn Kind.columns(k: Kind) -> Vec<str> {
+    let out: Vec<str> = ["block_number", "tx_hash", "log_index", "address"]
+    let rest: Vec<str> = match k {
+        .Transfer => ["from_address", "to_address", "value"],
+        .Swap => ["sender", "recipient", "amount0", "amount1", "sqrt_price_x96", "liquidity", "tick"],
+        .OrderFilled => ["version", "order_hash", "maker", "taker", "side", "token_id", "maker_asset_id",
+            "taker_asset_id", "maker_amount_filled", "taker_amount_filled", "fee", "builder", "metadata"],
+    }
+    for name in rest { out.push(name.clone()) }
+    out
+}
+
+/// Decodes one node log as `kind`. `.None` when the log does not have that event's exact shape,
+/// for example an ERC-721 `Transfer`, which shares the ERC-20 topic0.
+pub fn decode_row(kind: Kind, raw: rpc.Log) -> Option<Row> {
+    let .Ok(log) = try to_evm_log(raw) else { return .None }
+    let address = log.address
+    let .Ok(event) = try evm.decode_log(log) else { return .None }
+    let wanted = match kind {
+        .Transfer => event is .Transfer(_),
+        .Swap => event is .UniswapV3Swap(_),
+        .OrderFilled => event is .OrderFilled(_) | .OrderFilledV2(_),
+    }
+    if !wanted { return .None }
+    .Some(Row {
+        block_number: raw.block_number,
+        tx_hash: raw.tx_hash.clone(),
+        log_index: raw.log_index,
+        address,
+        event,
+    })
+}
+
+priv fn to_evm_log(raw: rpc.Log) -> evm.Log fails { evm.HexError } {
+    let topics: Vec<evm.B256> = Vec.with_capacity(raw.topics.len())
+    for i in 0..raw.topics.len() { topics.push(evm.B256.from_hex(raw.topics[i])?) }
+    evm.Log { address: evm.Address.from_hex(raw.address)?, topics, data: evm.hex_decode(raw.data)? }
+}
+
+/// Cells in `Kind.columns` order. Integers wider than 64 bits are decimal text.
+pub fn cells(row: Row) -> Vec<Cell> {
+    let out: Vec<Cell> = [
+        Cell.Int(row.block_number.to_i64()),
+        Cell.Text(row.tx_hash.clone()),
+        Cell.Int(row.log_index.to_i64()),
+        Cell.Text(row.address.to_hex()),
+    ]
+    match row.event {
+        .Transfer(t) => {
+            out.push(Cell.Text(t.from_address.to_hex()))
+            out.push(Cell.Text(t.to_address.to_hex()))
+            out.push(Cell.Text(t.value.to_decimal()))
+        },
+        .UniswapV3Swap(s) => {
+            out.push(Cell.Text(s.sender.to_hex()))
+            out.push(Cell.Text(s.recipient.to_hex()))
+            out.push(Cell.Text(s.amount0.to_decimal()))
+            out.push(Cell.Text(s.amount1.to_decimal()))
+            out.push(Cell.Text(s.sqrt_price_x96.to_decimal()))
+            out.push(Cell.Text(s.liquidity.to_decimal()))
+            out.push(Cell.Int(s.tick))
+        },
+        .OrderFilled(o) => {
+            out.push(Cell.Int(1))
+            out.push(Cell.Text(o.order_hash.to_hex()))
+            out.push(Cell.Text(o.maker.to_hex()))
+            out.push(Cell.Text(o.taker.to_hex()))
+            out.push(Cell.Null)
+            out.push(Cell.Null)
+            out.push(Cell.Text(o.maker_asset_id.to_decimal()))
+            out.push(Cell.Text(o.taker_asset_id.to_decimal()))
+            out.push(Cell.Text(o.maker_amount_filled.to_decimal()))
+            out.push(Cell.Text(o.taker_amount_filled.to_decimal()))
+            out.push(Cell.Text(o.fee.to_decimal()))
+            out.push(Cell.Null)
+            out.push(Cell.Null)
+        },
+        .OrderFilledV2(o) => {
+            out.push(Cell.Int(2))
+            out.push(Cell.Text(o.order_hash.to_hex()))
+            out.push(Cell.Text(o.maker.to_hex()))
+            out.push(Cell.Text(o.taker.to_hex()))
+            out.push(Cell.Int(o.side.to_i64()))
+            out.push(Cell.Text(o.token_id.to_decimal()))
+            out.push(Cell.Null)
+            out.push(Cell.Null)
+            out.push(Cell.Text(o.maker_amount_filled.to_decimal()))
+            out.push(Cell.Text(o.taker_amount_filled.to_decimal()))
+            out.push(Cell.Text(o.fee.to_decimal()))
+            out.push(Cell.Text(o.builder.to_hex()))
+            out.push(Cell.Text(o.metadata.to_hex()))
+        },
+    }
+    out
+}
+
+// Text cells are lowercase hex or decimal digits (`tx_hash` is checked by `rpc.parse_logs`),
+// so neither format needs escaping.
+
+pub fn encode_jsonl(kind: Kind, rows: [Row]) -> std.bytes.Bytes {
+    let columns = kind.columns()
+    let out = std.bytes.Bytes.new()
+    for r in 0..rows.len() {
+        let values = cells(rows[r])
+        out.push_str("{")
+        for i in 0..values.len() {
+            if i > 0 { out.push_str(",") }
+            out.push_str("\"")
+            out.push_str(columns[i])
+            out.push_str("\":")
+            match values[i] {
+                .Int(n) => out.push_i64(n),
+                .Text(s) => {
+                    out.push_str("\"")
+                    out.push_str(s)
+                    out.push_str("\"")
+                },
+                .Null => out.push_str("null"),
+            }
+        }
+        out.push_str("}\n")
+    }
+    out
+}
+
+/// A header line, then one line per row. Absent values are empty fields.
+pub fn encode_csv(kind: Kind, rows: [Row]) -> std.bytes.Bytes {
+    let columns = kind.columns()
+    let out = std.bytes.Bytes.new()
+    for i in 0..columns.len() {
+        if i > 0 { out.push_str(",") }
+        out.push_str(columns[i])
+    }
+    out.push_str("\n")
+    for r in 0..rows.len() {
+        let values = cells(rows[r])
+        for i in 0..values.len() {
+            if i > 0 { out.push_str(",") }
+            match values[i] {
+                .Int(n) => out.push_i64(n),
+                .Text(s) => out.push_str(s),
+                .Null => {},
+            }
+        }
+        out.push_str("\n")
+    }
+    out
+}
+
+/// Writes all rows at once. JSONL and CSV replace `path` atomically. SQLite upserts by
+/// `(block_number, log_index)` in one transaction, so re-running a range does not duplicate rows.
+pub fn write(path: str, format: Format, kind: Kind, rows: [Row]) needs { std.sys.Fs } fails { Error } {
+    match format {
+        .Jsonl => write_file(path, encode_jsonl(kind, rows).view_of())?,
+        .Csv => write_file(path, encode_csv(kind, rows).view_of())?,
+        .Sqlite => write_sqlite(path, kind, rows)?,
+    }
+}
+
+priv fn write_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.write_atomic(path, bytes)?
+    } catch {
+        e => fail Error.Io { detail: "$e" },
+    }
+}
+
+priv fn write_sqlite(path: str, kind: Kind, rows: [Row]) needs { std.sys.Fs } fails { Error } {
+    let table = kind.table()
+    let columns = kind.columns()
+    let names = std.text.join(columns, ", ")
+    let marks: Vec<str> = []
+    for _ in 0..columns.len() { marks.push("?") }
+    let holes = std.text.join(marks, ", ")
+    let defs: Vec<str> = []
+    for name in columns { defs.push(name.clone()) }
+    let body = std.text.join(defs, ", ")
+    let create = "CREATE TABLE IF NOT EXISTS $table ($body, PRIMARY KEY (block_number, log_index))"
+    let insert = "INSERT OR REPLACE INTO $table ($names) VALUES ($holes)"
+    try {
+        let db = bsqlite.Database.open_rw(path)?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec(create)?
+        db.transaction { mut tx =>
+            for r in 0..rows.len() {
+                let values = cells(rows[r])
+                let params: Vec<bsqlite.OwnedVal> = Vec.with_capacity(values.len())
+                for i in 0..values.len() {
+                    params.push(match values[i] {
+                        .Int(n) => bsqlite.OwnedVal.Int(n),
+                        .Text(s) => bsqlite.OwnedVal.Text(std.bytes.of_str(s)),
+                        .Null => bsqlite.OwnedVal.Null,
+                    })
+                }
+                let _ = tx.exec_params(insert, params.view_of())?
+            }
+        }?
+    } catch {
+        e => fail Error.Sqlite { detail: bsqlite.error_text(e) },
+    }
+}

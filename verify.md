@@ -10,6 +10,12 @@ rg '\x{2014}' README.md CLAUDE.md verify.md docs/ src/ tests/ 2>/dev/null || tru
 ```
 Expected: zero matches (no em dashes).
 
+`EM_DASH_COUNT`, over tracked files (this is the number to report):
+```sh
+git ls-files -z | xargs -0 cat | grep -c $'\xe2\x80\x94'
+```
+Expected: `0`.
+
 ## 2. Blood toolchain checks
 ```sh
 blood --version
@@ -18,7 +24,10 @@ blood test
 blood check
 blood lint
 ```
-Expected: `blood 0.0.22`; `test`, `check` and `lint` exit 0; `test` reports `failed=0 refused=0`.
+Expected: `blood 0.0.22`; `test`, `check` and `lint` exit 0; `test` reports `passed=69 failed=0 refused=0`.
+One `test` command covers M1 (types, hex, ABI), M2 (RPC, ingestion) and M3 (storage, CLI, offline sync). No test needs the network; the live M2 test skips unless `GRAPHOPS_RPC_URL` or `RPC_URL` is set.
+
+`lint` prints advice-level findings from dependencies. `blood-lint.json` turns off `unwired_export`: with a program entry it flags library functions that only tests call, and 0.0.22 cannot scope the allowance to one function.
 
 Wider property sweep:
 ```sh
@@ -32,11 +41,26 @@ The Blood tests assert the values in `tests/real_vectors_tests.blood`. This chec
 ```sh
 python3 -I tests/cross_check.py
 ```
-Expected: `rows=5` and `mismatches=0`.
+Expected: `rows=7` and `mismatches=0`.
 
-Not proven by this:
+## 4. Live end-to-end smoke test
+Needs network access to a public RPC. Uses a 20 block window, 64 blocks behind the head.
+```sh
+RPC=https://base.gateway.tenderly.co
+USDC=0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913
+HEAD=$(blood run -- head --rpc $RPC)
+OUT=$(mktemp -d)
+for f in jsonl csv sqlite; do
+  blood run -- sync --rpc $RPC --address $USDC --event transfer \
+    --from $((HEAD - 83)) --to $((HEAD - 64)) --format $f --out $OUT/usdc.$f
+done
+head -3 $OUT/usdc.jsonl
+```
+Expected: each run exits 0 and prints `blocks=20 logs=N rows=N skipped=0 elapsed_ms=... rows_per_sec=...` with the same non-zero `N`.
+
+Not proven by the sections above:
 - Parity with the Rust Nuthatch decoder itself; no Rust oracle run exists yet.
-- Any Base log, or any real `OrderFilled` log. The `OrderFilled` vector is synthetic.
+- A real V1 `OrderFilled` log. That vector is synthetic. The two V2 vectors are real Polygon logs.
 - Speed or memory against Rust; there is no benchmark yet.
 
 Known divergence: this decoder rejects dirty high bytes in narrow types and data of the wrong length. `cast` accepts both, and Rust Nuthatch may too.
