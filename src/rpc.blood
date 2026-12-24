@@ -1,0 +1,450 @@
+/// JSON-RPC 2.0 client for EVM nodes. Everything a node returns is untrusted input.
+namespace rpc
+
+/// The endpoint URL usually carries an API key: never print it, and do not derive `Show` here.
+pub struct Config {
+    pub url: str
+    pub max_attempts: u64 = 5
+    pub backoff_ms: u64 = 250
+    pub max_backoff_ms: u64 = 8_000
+    pub timeout_ms: u64 = 30_000
+    pub max_response_bytes: u64 = 67_108_864
+}
+
+pub fn Config.new(url: str) -> Config { Config { url: url.clone() } }
+
+/// `GRAPHOPS_RPC_URL` first, then `RPC_URL`.
+pub fn Config.from_env() -> Option<Config> needs { std.sys.Env } {
+    for name in ["GRAPHOPS_RPC_URL", "RPC_URL"] {
+        if std.sys.Env.var(name) is .Some(url) && !url.is_empty() {
+            return .Some(Config.new(url))
+        }
+    }
+    .None
+}
+
+@derive(std.Eq, std.Show)
+pub enum Error {
+    Transport { detail: str },
+    Http { status: u64 },
+    Node { code: i64, message: str },
+    RangeLimit { message: str },
+    TooLarge,
+    Decode { detail: str },
+    BadInput { detail: str },
+}
+
+// ---- transport ----
+
+pub struct HttpReply {
+    pub status: u64
+    pub body: Vec<u8>
+    pub retry_after_ms: u64 = 0
+}
+
+@derive(std.Eq, std.Show)
+pub enum TransportError {
+    Retryable { detail: str },
+    Fatal { detail: str },
+    TooLarge,
+}
+
+pub service Transport {
+    fn post(body: str) -> HttpReply fails { TransportError };
+}
+
+/// Error details are fixed strings on purpose: client errors embed the URL.
+pub layer HttpTransport(url: str, timeout_ms: u64, max_bytes: u64): Transport needs { http.Client } {
+    fn post(body: str) -> HttpReply fails { TransportError } {
+        let req = http.ClientRequest.post(url)
+            .with_json_body(body)
+            .with_timeout(http.ClientTimeout { total_ms: timeout_ms })
+            .with_max_response_bytes(max_bytes)
+        try {
+            let resp = http.Client.execute(req)?
+            let wait = retry_after_ms(resp.headers.get("Retry-After"))
+            HttpReply { status: resp.status.to_u64(), body: resp.body.clone(), retry_after_ms: wait }
+        } catch {
+            http.ClientError.Request { kind, .. } => match kind {
+                http.RequestError.Timeout { .. } => fail TransportError.Retryable { detail: "timeout" },
+                http.RequestError.Connect { .. } => fail TransportError.Retryable { detail: "connect failed" },
+                http.RequestError.Dns { .. } => fail TransportError.Retryable { detail: "dns failed" },
+                http.RequestError.Transport { .. } => fail TransportError.Retryable { detail: "transport failed" },
+                http.RequestError.BodyRead { .. } => fail TransportError.Retryable { detail: "body read failed" },
+                http.RequestError.Tls { .. } => fail TransportError.Fatal { detail: "tls failed" },
+                http.RequestError.Insecure => fail TransportError.Fatal { detail: "plain http refused" },
+                _ => fail TransportError.Fatal { detail: "request rejected" },
+            },
+            http.ClientError.Response { kind, .. } => match kind {
+                http.ResponseError.BodyTooLarge { .. } => fail TransportError.TooLarge,
+                _ => fail TransportError.Fatal { detail: "bad http response" },
+            },
+        }
+    }
+}
+
+priv fn retry_after_ms(header: Option<str>) -> u64 {
+    let .Some(value) = header else { return 0 }
+    let secs = std.num.parse_u64(value.trim()) ?? 0
+    if secs > 3_600 { 3_600_000 } else { secs * 1_000 }
+}
+
+// ---- hex ----
+
+pub fn parse_quantity(s: str) -> u64 fails { Error } {
+    if !s.starts_with("0x") || s.len() < 3 || s.len() > 18 {
+        fail Error.Decode { detail: "bad hex quantity" }
+    }
+    let n: u64 = 0
+    for i in 2..s.len() {
+        let c = s.byte(i)
+        let digit = if c >= '0' && c <= '9' {
+            c - '0'
+        } else if c >= 'a' && c <= 'f' {
+            c - 'a' + 10
+        } else if c >= 'A' && c <= 'F' {
+            c - 'A' + 10
+        } else {
+            fail Error.Decode { detail: "bad hex digit" }
+        }
+        n = n * 16 + digit.to_u64()
+    }
+    n
+}
+
+pub fn format_quantity(n: u64) -> str {
+    let digits = "0123456789abcdef"
+    let shift: u64 = 60
+    while shift > 0 && (n >> shift) == 0 { shift -= 4 }
+    let out = std.bytes.Bytes.new()
+    out.push_str("0x")
+    loop {
+        out.push_byte(digits.byte((n >> shift) & 15))
+        if shift == 0 { break }
+        shift -= 4
+    }
+    out.to_str() ?? ""
+}
+
+/// `0x` then an even number of hex digits; `bytes` pins the decoded length when non-zero.
+priv fn is_hex_data(s: str, bytes: u64) -> bool {
+    if !s.starts_with("0x") || s.len() % 2 != 0 { return false }
+    if bytes != 0 && s.len() != 2 + bytes * 2 { return false }
+    for i in 2..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+        if !ok { return false }
+    }
+    true
+}
+
+// ---- requests ----
+
+pub fn encode_request(method: str, params: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$method\",\"params\":$params}"
+}
+
+/// Empty `addresses` matches any contract. An empty topic position is a wildcard.
+pub struct LogFilter {
+    pub addresses: Vec<str> = []
+    pub topics: Vec<Vec<str>> = []
+}
+
+priv fn push_string_list(mut out: str, items: [str], bytes: u64) fails { Error } {
+    out.push("[")
+    for i in 0..items.len() {
+        if !is_hex_data(items[i], bytes) { fail Error.BadInput { detail: "bad address or topic" } }
+        if i > 0 { out.push(",") }
+        out.push("\"")
+        out.push(items[i])
+        out.push("\"")
+    }
+    out.push("]")
+}
+
+pub fn encode_logs_params(filter: LogFilter, from_block: u64, to_block: u64) -> str fails { Error } {
+    if filter.topics.len() > 4 { fail Error.BadInput { detail: "more than 4 topic positions" } }
+    let from_hex = format_quantity(from_block)
+    let to_hex = format_quantity(to_block)
+    let out = "[{\"fromBlock\":\"$from_hex\",\"toBlock\":\"$to_hex\""
+    if !filter.addresses.is_empty() {
+        out.push(",\"address\":")
+        push_string_list(mut out, filter.addresses.view_of(), 20)?
+    }
+    if !filter.topics.is_empty() {
+        out.push(",\"topics\":[")
+        for i in 0..filter.topics.len() {
+            if i > 0 { out.push(",") }
+            if filter.topics[i].is_empty() {
+                out.push("null")
+            } else {
+                push_string_list(mut out, filter.topics[i].view_of(), 32)?
+            }
+        }
+        out.push("]")
+    }
+    out.push("}]")
+    out
+}
+
+// ---- responses ----
+
+/// Providers disagree on codes (`-32005` means either), so the message decides.
+/// Rate limits are matched first: they also say "limit exceeded".
+pub fn classify_node_error(code: i64, message: str) -> Error {
+    let m = lowercase(message)
+    for marker in ["rate limit", "too many requests", "request rate", "throughput", "capacity"] {
+        if m.contains(marker) { return Error.Http { status: 429 } }
+    }
+    for marker in ["block range", "ranges over", "range is too", "range too", "returned more than", "too many results",
+        "max results", "response size", "response is too", "too large", "query timeout", "limit exceeded"] {
+        if m.contains(marker) { return Error.RangeLimit { message: message.clone() } }
+    }
+    Error.Node { code, message: message.clone() }
+}
+
+priv fn lowercase(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    out.to_str() ?? ""
+}
+
+/// Returns the raw JSON of `result`, or fails with the classified node error.
+pub fn parse_envelope(body: [u8]) -> Vec<u8> fails { Error } {
+    try {
+        let root = std.json.Cursor.new(body)
+        if root.get_field("error")? is .Some(err) && !(err.kind()? is .Null) {
+            let code = err.field("code")?.as_i64()?
+            let message = err.str_or("message", "")?
+            fail classify_node_error(code, message)
+        }
+        if root.field("id")?.as_u64()? != 1 { fail Error.Decode { detail: "response id mismatch" } }
+        let result = root.field("result")?.raw()?
+        let out: Vec<u8> = Vec.with_capacity(result.len())
+        for i in 0..result.len() { out.push(result[i]) }
+        out
+    } catch {
+        std.json.Bad { .. } => fail Error.Decode { detail: "malformed json response" },
+        e => fail e,
+    }
+}
+
+pub struct Block {
+    pub number: u64
+    pub hash: str
+    pub timestamp: u64
+    pub tx_count: u64
+}
+
+pub struct Log {
+    pub block_number: u64
+    pub tx_hash: str
+    pub log_index: u64
+    pub address: str
+    pub topics: Vec<str>
+    pub data: str
+}
+
+priv fn hex_field(obj: std.json.Cursor, key: str, bytes: u64) -> str fails { Error, std.json.Bad } {
+    let value = obj.field(key)?.as_str()?
+    if !is_hex_data(value, bytes) { fail Error.Decode { detail: "bad hex field $key" } }
+    value
+}
+
+priv fn quantity_field(obj: std.json.Cursor, key: str) -> u64 fails { Error, std.json.Bad } {
+    let value = obj.field(key)?.as_str()?
+    parse_quantity(value)?
+}
+
+pub fn parse_block(result: [u8]) -> Block fails { Error } {
+    try {
+        let obj = std.json.Cursor.new(result)
+        if obj.kind()? is .Null { fail Error.Decode { detail: "block not found" } }
+        let txs = obj.field("transactions")?
+        let count: u64 = 0
+        while txs.next_elem()? is .Some(_) { count += 1 }
+        Block {
+            number: quantity_field(obj, "number")?,
+            hash: hex_field(obj, "hash", 32)?,
+            timestamp: quantity_field(obj, "timestamp")?,
+            tx_count: count,
+        }
+    } catch {
+        std.json.Bad { .. } => fail Error.Decode { detail: "malformed block" },
+        e => fail e,
+    }
+}
+
+priv fn parse_log(obj: std.json.Cursor) -> Log fails { Error, std.json.Bad } {
+    if obj.bool_or("removed", false)? { fail Error.Decode { detail: "removed log (reorg)" } }
+    let list = obj.field("topics")?
+    let topics: Vec<str> = []
+    while list.next_elem()? is .Some(item) {
+        let topic = item.as_str()?
+        if topics.len() == 4 || !is_hex_data(topic, 32) { fail Error.Decode { detail: "bad topic" } }
+        topics.push(topic)
+    }
+    Log {
+        block_number: quantity_field(obj, "blockNumber")?,
+        tx_hash: hex_field(obj, "transactionHash", 32)?,
+        log_index: quantity_field(obj, "logIndex")?,
+        address: hex_field(obj, "address", 20)?,
+        topics,
+        data: hex_field(obj, "data", 0)?,
+    }
+}
+
+/// Appends to `out`, rejecting logs outside the requested range.
+pub fn parse_logs(result: [u8], from_block: u64, to_block: u64, mut out: Vec<Log>) fails { Error } {
+    try {
+        let list = std.json.Cursor.new(result)
+        if !(list.kind()? is .Array) { fail Error.Decode { detail: "logs result is not an array" } }
+        while list.next_elem()? is .Some(item) {
+            let log = parse_log(item)?
+            if log.block_number < from_block || log.block_number > to_block {
+                fail Error.Decode { detail: "log outside requested range" }
+            }
+            out.push(log)
+        }
+    } catch {
+        std.json.Bad { .. } => fail Error.Decode { detail: "malformed log" },
+        e => fail e,
+    }
+}
+
+// ---- calls ----
+
+pub struct Reply {
+    pub result: Vec<u8>
+    pub retries: u64
+}
+
+pub fn backoff_delay_ms(config: Config, retry: u64, retry_after_ms: u64) -> u64 {
+    let delay = config.backoff_ms
+    for _ in 0..retry {
+        if delay >= config.max_backoff_ms { break }
+        delay *= 2
+    }
+    if retry_after_ms > delay { delay = retry_after_ms }
+    if delay > config.max_backoff_ms { config.max_backoff_ms } else { delay }
+}
+
+priv fn is_transient(status: u64) -> bool {
+    status == 408 || status == 429 || status == 500 || status == 502 || status == 503 || status == 504
+}
+
+priv enum Attempt {
+    Done { result: Vec<u8> },
+    Again { failure: Error, wait_ms: u64 },
+}
+
+/// `Again` is a transient failure; anything that fails is final.
+priv fn attempt(body: str) -> Attempt needs { Transport } fails { Error } {
+    let reply = try {
+        Transport.post(body)?
+    } catch {
+        TransportError.Retryable { detail } => return Attempt.Again { failure: Error.Transport { detail: detail.clone() }, wait_ms: 0 },
+        TransportError.Fatal { detail } => fail Error.Transport { detail: detail.clone() },
+        TransportError.TooLarge => fail Error.TooLarge,
+    }
+    if reply.status == 413 { fail Error.TooLarge }
+    let ok = reply.status >= 200 && reply.status < 300
+    try {
+        let result = parse_envelope(reply.body.view_of())?
+        if !ok { fail Error.Http { status: reply.status } }
+        Attempt.Done { result }
+    } catch {
+        err => {
+            // Range limits often arrive as 400 or 500 with a JSON-RPC error body.
+            if err is .RangeLimit { fail err }
+            let rate_limited = err == Error.Http { status: 429 }
+            if ok && !rate_limited { fail err }
+            let status = if ok { 429 } else { reply.status }
+            if !is_transient(status) { fail Error.Http { status } }
+            Attempt.Again { failure: Error.Http { status }, wait_ms: reply.retry_after_ms }
+        },
+    }
+}
+
+/// One JSON-RPC call with bounded retry on transient failures.
+pub fn call(config: Config, method: str, params: str) -> Reply needs { Transport, std.sys.Clock } fails { Error } {
+    let body = encode_request(method, params)
+    let retries: u64 = 0
+    loop {
+        match attempt(body)? {
+            Attempt.Done { result } => return Reply { result: result.clone(), retries },
+            Attempt.Again { failure, wait_ms } => {
+                if retries + 1 >= config.max_attempts { fail failure.clone() }
+                std.sys.Clock.sleep(std.time.nanos(backoff_delay_ms(config, retries, wait_ms) * 1_000_000))
+                retries += 1
+            },
+        }
+    }
+}
+
+pub fn block_number(config: Config) -> u64 needs { Transport, std.sys.Clock } fails { Error } {
+    let reply = call(config, "eth_blockNumber", "[]")?
+    try {
+        let text = std.json.Cursor.new(reply.result.view_of()).as_str()?
+        parse_quantity(text)?
+    } catch {
+        std.json.Bad { .. } => fail Error.Decode { detail: "malformed block number" },
+        e => fail e,
+    }
+}
+
+pub fn get_block(config: Config, number: u64) -> Block needs { Transport, std.sys.Clock } fails { Error } {
+    let tag = format_quantity(number)
+    let reply = call(config, "eth_getBlockByNumber", "[\"$tag\",false]")?
+    let block = parse_block(reply.result.view_of())?
+    if block.number != number { fail Error.Decode { detail: "wrong block returned" } }
+    block
+}
+
+pub struct LogBatch {
+    pub logs: Vec<Log> = []
+    pub requests: u64 = 0
+    pub retries: u64 = 0
+    pub splits: u64 = 0
+    /// Narrowest block span that had to be used; a hint for the next range.
+    pub min_span: u64 = 0
+}
+
+@derive(Copy)
+priv struct Span {
+    from_block: u64
+    to_block: u64
+}
+
+/// `eth_getLogs` over an inclusive range, halving on range or size limits. Logs stay in block order.
+pub fn get_logs(config: Config, filter: LogFilter, from_block: u64, to_block: u64) -> LogBatch needs { Transport, std.sys.Clock } fails { Error } {
+    if from_block > to_block { fail Error.BadInput { detail: "from_block is after to_block" } }
+    let batch = LogBatch {}
+    let pending: Vec<Span> = []
+    pending.push(Span { from_block, to_block })
+    while !pending.is_empty() {
+        let span = pending.pop() ?? Span { from_block, to_block }
+        let params = encode_logs_params(filter, span.from_block, span.to_block)?
+        batch.requests += 1
+        try {
+            let reply = call(config, "eth_getLogs", params)?
+            batch.retries += reply.retries
+            parse_logs(reply.result.view_of(), span.from_block, span.to_block, mut batch.logs)?
+            let width = span.to_block - span.from_block + 1
+            if batch.min_span == 0 || width < batch.min_span { batch.min_span = width }
+        } catch {
+            e => {
+                let splittable = e is .RangeLimit | .TooLarge
+                if !splittable || span.from_block == span.to_block { fail e }
+                let mid = span.from_block + (span.to_block - span.from_block) / 2
+                batch.splits += 1
+                pending.push(Span { from_block: mid + 1, to_block: span.to_block })
+                pending.push(Span { from_block: span.from_block, to_block: mid })
+            },
+        }
+    }
+    batch
+}
