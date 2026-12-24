@@ -5,7 +5,7 @@ pub const USAGE: str = "usage:
   blood run -- head [--rpc <url>]
   blood run -- sync [--rpc <url>] --address <0x...> --event <transfer|swap|orderfilled>
                     --from <block> --to <block> --out <path>
-                    [--format jsonl|csv|sqlite] [--chunk <blocks>]
+                    [--format jsonl|csv|sqlite] [--chunk <blocks>] [--checkpoint <path>]
 --rpc defaults to GRAPHOPS_RPC_URL, then RPC_URL."
 
 @derive(std.Eq, std.Show)
@@ -22,6 +22,7 @@ pub struct SyncArgs {
     pub out: str
     pub format: storage.Format
     pub chunk_blocks: u64
+    pub checkpoint: Option<str> = .None
 }
 
 pub enum Command {
@@ -56,7 +57,7 @@ pub fn parse_args(args: [str]) -> Command fails { UsageError } {
     let allowed: Vec<str> = if command == "head" {
         ["--rpc"]
     } else {
-        ["--rpc", "--address", "--event", "--from", "--to", "--out", "--format", "--chunk"]
+        ["--rpc", "--address", "--event", "--from", "--to", "--out", "--format", "--chunk", "--checkpoint"]
     }
     let flags: Map<str, str> = Map.new()
     let i: u64 = 1
@@ -99,15 +100,19 @@ pub fn parse_args(args: [str]) -> Command fails { UsageError } {
     if from_block > to_block { fail UsageError.Bad { detail: "--from is after --to" } }
     let chunk_blocks = if flags.lookup("--chunk") is .Some(text) { number("--chunk", text)? } else { 100 }
     if chunk_blocks == 0 { fail UsageError.Bad { detail: "--chunk must be positive" } }
+    let out = required(flags, "--out")?
+    let checkpoint = flags.lookup("--checkpoint")
+    if checkpoint is .Some(path) && path == out { fail UsageError.Bad { detail: "--checkpoint and --out must differ" } }
     Command.Sync(SyncArgs {
         rpc: url,
         address,
         kind,
         from_block,
         to_block,
-        out: required(flags, "--out")?,
+        out,
         format,
         chunk_blocks,
+        checkpoint,
     })
 }
 
@@ -124,23 +129,39 @@ priv fn number(name: str, text: str) -> u64 fails { UsageError } {
     }
 }
 
-/// Fetches, decodes and then writes once, so a failed fetch leaves no partial output.
+/// Writes each chunk as it arrives. Nothing is touched until the first fetch succeeds.
+/// With a checkpoint, an interrupted run resumes after the last flushed chunk.
 pub fn sync(config: rpc.Config, args: SyncArgs) -> Report needs { rpc.Transport, std.sys.Clock, std.sys.Fs } fails { rpc.Error, storage.Error } {
     let started = std.sys.Clock.now()
+    let job = job_key(args)
+    let next = args.from_block
+    let fresh = true
+    if args.checkpoint is .Some(path) {
+        if storage.load_checkpoint(path)? is .Some(saved) {
+            if saved.job != job { fail storage.Error.Checkpoint { detail: "it belongs to a different sync" } }
+            storage.rewind(args.out, args.format, saved.bytes)?
+            if saved.to_block >= args.to_block {
+                return Report { blocks: 0, logs: 0, rows: 0, skipped: 0, elapsed_ns: std.sys.Clock.now() - started }
+            }
+            next = saved.to_block + 1
+            fresh = false
+        }
+    }
     let filter = rpc.LogFilter { addresses: [args.address.clone()], topics: [args.kind.topic0()] }
     let walker = ingest.Walker.new(ingest.Plan {
-        from_block: args.from_block,
+        from_block: next,
         to_block: args.to_block,
         chunk_blocks: args.chunk_blocks,
     })?
-    let rows: Vec<storage.Row> = []
     let blocks: u64 = 0
     let logs: u64 = 0
+    let written: u64 = 0
     let skipped: u64 = 0
     while !walker.done {
         let step = walker.step(config, filter)?
         blocks += step.blocks
         logs += step.batch.logs.len()
+        let rows: Vec<storage.Row> = []
         for i in 0..step.batch.logs.len() {
             if storage.decode_row(args.kind, step.batch.logs[i]) is .Some(row) {
                 rows.push(row.clone())
@@ -148,9 +169,29 @@ pub fn sync(config: rpc.Config, args: SyncArgs) -> Report needs { rpc.Transport,
                 skipped += 1
             }
         }
+        if fresh {
+            storage.create(args.out, args.format, args.kind)?
+            fresh = false
+        }
+        let bytes = storage.append(args.out, args.format, args.kind, rows.view_of())?
+        written += rows.len()
+        if args.checkpoint is .Some(path) {
+            storage.save_checkpoint(path, storage.Checkpoint { to_block: step.to_block, bytes, job: job.clone() })?
+        }
     }
-    storage.write(args.out, args.format, args.kind, rows.view_of())?
-    Report { blocks, logs, rows: rows.len(), skipped, elapsed_ns: std.sys.Clock.now() - started }
+    Report { blocks, logs, rows: written, skipped, elapsed_ns: std.sys.Clock.now() - started }
+}
+
+priv fn job_key(args: SyncArgs) -> str {
+    let event = args.kind.table()
+    let format = match args.format {
+        .Jsonl => "jsonl",
+        .Csv => "csv",
+        .Sqlite => "sqlite",
+    }
+    // Checksummed and lowercase spellings are the same contract.
+    let address = if (try evm.Address.from_hex(args.address)) is .Ok(a) { a.to_hex() } else { args.address.clone() }
+    "$event $format ${args.from_block} $address ${args.out}"
 }
 
 priv fn endpoint(flag: Option<str>) -> rpc.Config needs { std.sys.Env } fails { UsageError } {
@@ -213,6 +254,7 @@ pub fn main() -> u8 {
                 rpc.Error.BadInput { detail } => report_failure("bad input: $detail"),
                 storage.Error.Io { detail } => report_failure("write failed: $detail"),
                 storage.Error.Sqlite { detail } => report_failure("sqlite: $detail"),
+                storage.Error.Checkpoint { detail } => report_failure("checkpoint: $detail"),
             }
         }
     }

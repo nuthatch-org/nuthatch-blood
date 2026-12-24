@@ -24,8 +24,8 @@ blood test
 blood check
 blood lint
 ```
-Expected: `blood 0.0.22`; `test`, `check` and `lint` exit 0; `test` reports `passed=69 failed=0 refused=0`.
-One `test` command covers M1 (types, hex, ABI), M2 (RPC, ingestion) and M3 (storage, CLI, offline sync). No test needs the network; the live M2 test skips unless `GRAPHOPS_RPC_URL` or `RPC_URL` is set.
+Expected: `blood 0.0.22`; `test`, `check` and `lint` exit 0; `test` reports `passed=74 failed=0 refused=0`.
+One `test` command covers M1 (types, hex, ABI), M2 (RPC, ingestion) and M3 (storage, CLI, offline sync) and M4 (chunked writes, checkpoint resume). No test needs the network; the live M2 test skips unless `GRAPHOPS_RPC_URL` or `RPC_URL` is set.
 
 `lint` prints advice-level findings from dependencies. `blood-lint.json` turns off `unwired_export`: with a program entry it flags library functions that only tests call, and 0.0.22 cannot scope the allowance to one function.
 
@@ -57,6 +57,16 @@ done
 head -3 $OUT/usdc.jsonl
 ```
 Expected: each run exits 0 and prints `blocks=20 logs=N rows=N skipped=0 elapsed_ms=... rows_per_sec=...` with the same non-zero `N`.
+
+Then resume. The first run stops halfway, the second finishes it, and the third has nothing left:
+```sh
+for to in $((HEAD - 74)) $((HEAD - 64)) $((HEAD - 64)); do
+  blood run -- sync --rpc $RPC --address $USDC --event transfer --chunk 10 \
+    --from $((HEAD - 83)) --to $to --out $OUT/resumed.jsonl --checkpoint $OUT/mark
+done
+cmp $OUT/usdc.jsonl $OUT/resumed.jsonl
+```
+Expected: the last run prints `blocks=0 ... rows=0` and `cmp` exits 0.
 
 Not proven by the sections above:
 - Parity with the Rust Nuthatch decoder itself; no Rust oracle run exists yet.

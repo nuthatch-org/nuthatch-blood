@@ -33,6 +33,7 @@ pub fn Stats.blocks_per_sec(s: Stats) -> u64 { per_second(s.blocks, s.elapsed_ns
 
 pub struct Step {
     pub blocks: u64
+    pub to_block: u64
     pub batch: rpc.LogBatch
 }
 
@@ -70,7 +71,7 @@ pub fn Walker.step(mut w: Walker, config: rpc.Config, filter: rpc.LogFilter) -> 
         }
     }
     if end == w.plan.to_block { w.done = true } else { w.next = end + 1 }
-    Step { blocks, batch }
+    Step { blocks, to_block: end, batch }
 }
 
 pub fn run(config: rpc.Config, filter: rpc.LogFilter, plan: Plan) -> Stats needs { rpc.Transport, std.sys.Clock } fails { rpc.Error } {

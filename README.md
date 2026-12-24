@@ -15,15 +15,16 @@ Rust `nuthatch-org/nuthatch` (`main`) stays live and maintained for production u
 ```sh
 blood run -- head --rpc <url>
 blood run -- sync --rpc <url> --address <0x...> --event <transfer|swap|orderfilled> \
-  --from <block> --to <block> --out <path> [--format jsonl|csv|sqlite] [--chunk <blocks>]
+  --from <block> --to <block> --out <path> [--format jsonl|csv|sqlite] [--chunk <blocks>] [--checkpoint <path>]
 ```
 
 `--rpc` defaults to `GRAPHOPS_RPC_URL`, then `RPC_URL`; prefer those for URLs that carry a key.
 
 - `transfer` is ERC-20 `Transfer`, `swap` is Uniswap V3 `Swap`, `orderfilled` is Polymarket CTF Exchange V1 and V2.
 - Logs with the right topic0 but another shape (for example ERC-721 transfers) are counted as `skipped`.
-- Rows are held in memory and written once at the end, so size the block range to fit.
-- JSONL and CSV replace the output file. SQLite upserts into one table per event, keyed by `(block_number, log_index)`: use one database file per chain.
+- Rows are written after each chunk, so memory follows `--chunk`, not the block range. A failed run keeps the chunks already written.
+- `--checkpoint <path>` records the last flushed block. Running the same command again resumes after it, cutting any unrecorded tail from JSONL and CSV; a larger `--to` extends the output. A different address, event, format, `--from` or `--out` is refused. It does not detect reorgs, and two runs must not share one.
+- Without a checkpoint, JSONL and CSV replace the output file. SQLite upserts into one table per event, keyed by `(block_number, log_index)`: use one database file per chain.
 - This is an MVP store. `burrmill` integration is not done.
 
 ## Verification

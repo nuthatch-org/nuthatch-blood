@@ -11,6 +11,7 @@ pub enum Format { Jsonl, Csv, Sqlite }
 pub enum Error {
     Io { detail: str },
     Sqlite { detail: str },
+    Checkpoint { detail: str },
 }
 
 pub struct Row {
@@ -193,19 +194,95 @@ pub fn encode_csv(kind: Kind, rows: [Row]) -> std.bytes.Bytes {
     out
 }
 
-/// Writes all rows at once. JSONL and CSV replace `path` atomically. SQLite upserts by
-/// `(block_number, log_index)` in one transaction, so re-running a range does not duplicate rows.
-pub fn write(path: str, format: Format, kind: Kind, rows: [Row]) needs { std.sys.Fs } fails { Error } {
+/// Starts a new output. JSONL and CSV are replaced; SQLite is kept and upserted into.
+pub fn create(path: str, format: Format, kind: Kind) needs { std.sys.Fs } fails { Error } {
+    let none: Vec<Row> = []
     match format {
-        .Jsonl => write_file(path, encode_jsonl(kind, rows).view_of())?,
-        .Csv => write_file(path, encode_csv(kind, rows).view_of())?,
-        .Sqlite => write_sqlite(path, kind, rows)?,
+        .Jsonl => write_file(path, encode_jsonl(kind, none.view_of()).view_of())?,
+        .Csv => write_file(path, encode_csv(kind, none.view_of()).view_of())?,
+        .Sqlite => {},
     }
+}
+
+/// Appends one chunk durably and returns the JSONL or CSV length, or 0 for SQLite.
+/// SQLite upserts by `(block_number, log_index)` in one transaction.
+pub fn append(path: str, format: Format, kind: Kind, rows: [Row]) -> u64 needs { std.sys.Fs } fails { Error } {
+    match format {
+        .Jsonl => append_file(path, encode_jsonl(kind, rows).view_of())?,
+        .Csv => {
+            let all = encode_csv(kind, rows)
+            let none: Vec<Row> = []
+            let header = encode_csv(kind, none.view_of()).len()
+            append_file(path, all.view_of()[header..all.len()])?
+        },
+        .Sqlite => {
+            write_sqlite(path, kind, rows)?
+            0
+        },
+    }
+}
+
+/// Drops anything appended after the checkpoint, so a chunk that is fetched again is not doubled.
+pub fn rewind(path: str, format: Format, bytes: u64) needs { std.sys.Fs } fails { Error } {
+    try {
+        if !std.sys.Fs.exists(path)? { fail Error.Checkpoint { detail: "output file is missing" } }
+        if format != Format.Sqlite {
+            let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite)?
+            defer std.sys.Fs.close(move fd)?
+            if std.sys.Fs.size(fd)? < bytes { fail Error.Checkpoint { detail: "output is shorter than the checkpoint" } }
+            std.sys.Fs.truncate(fd, bytes)?
+        }
+    } catch {
+        std.sys.IoError { .. } => fail Error.Io { detail: "cannot rewind output" },
+        e => fail e,
+    }
+}
+
+/// `job` pins everything that must not change between a run and its resume.
+pub struct Checkpoint {
+    pub to_block: u64
+    pub bytes: u64
+    pub job: str
+}
+
+/// `.None` when there is no checkpoint yet. A damaged one fails rather than restarting.
+pub fn load_checkpoint(path: str) -> Option<Checkpoint> needs { std.sys.Fs } fails { Error } {
+    try {
+        if !std.sys.Fs.exists(path)? { return .None }
+        let lines = std.sys.Fs.read_text(path)?.lines()
+        if lines.len() != 3 { fail Error.Checkpoint { detail: "malformed checkpoint" } }
+        .Some(Checkpoint {
+            to_block: std.num.parse_u64(lines[0])?,
+            bytes: std.num.parse_u64(lines[1])?,
+            job: lines[2].clone(),
+        })
+    } catch {
+        std.sys.IoError { .. } => fail Error.Io { detail: "cannot read checkpoint" },
+        std.Malformed { .. } | std.Overflow { .. } => fail Error.Checkpoint { detail: "malformed checkpoint" },
+        e => fail e,
+    }
+}
+
+pub fn save_checkpoint(path: str, c: Checkpoint) needs { std.sys.Fs } fails { Error } {
+    let text = "${c.to_block}\n${c.bytes}\n${c.job}\n"
+    write_file(path, std.bytes.of_str(text).view_of())?
 }
 
 priv fn write_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
     try {
         std.sys.Fs.write_atomic(path, bytes)?
+    } catch {
+        e => fail Error.Io { detail: "$e" },
+    }
+}
+
+priv fn append_file(path: str, bytes: [u8]) -> u64 needs { std.sys.Fs } fails { Error } {
+    try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+        defer std.sys.Fs.close(move fd)?
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+        std.sys.Fs.size(fd)?
     } catch {
         e => fail Error.Io { detail: "$e" },
     }

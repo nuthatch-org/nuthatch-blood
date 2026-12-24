@@ -177,6 +177,154 @@ test "sqlite upserts, so a repeated sync does not duplicate rows" {
     }
 }
 
+/// Serves `TransferNode` logs but dies for any range starting after `limit`.
+layer DiesAfter(limit: u64): rpc.Transport {
+    fn post(body: str) -> rpc.HttpReply fails { rpc.TransportError } {
+        let from_block = param(body, "\"fromBlock\":\"")
+        if from_block > limit { fail rpc.TransportError.Fatal { detail: "interrupted" } }
+        let to_block = param(body, "\"toBlock\":\"")
+        let out = r#"{"jsonrpc":"2.0","id":1,"result":["#
+        for n in from_block..=to_block {
+            if n > from_block { out.push(",") }
+            out.push(transfer_json(n, "0x0", false))
+        }
+        out.push("]}")
+        rpc.HttpReply { status: 200, body: std.bytes.of_str(out) }
+    }
+}
+
+fn resumable(out: str, format: storage.Format, checkpoint: str) -> app.SyncArgs {
+    let args = args_for(out, format)
+    args.checkpoint = .Some(checkpoint.clone())
+    args
+}
+
+fn run_sync(args: app.SyncArgs) -> app.Report needs { rpc.Transport, std.sys.Clock, std.sys.Fs } fails { rpc.Error, storage.Error } {
+    app.sync(rpc.Config.new("https://offline.invalid"), args)?
+}
+
+fn interrupted(args: app.SyncArgs) -> bool needs { rpc.Transport, std.sys.Clock, std.sys.Fs } fails { rpc.Error, storage.Error } {
+    try {
+        let _ = run_sync(args)?
+        false
+    } catch {
+        rpc.Error.Transport { .. } => true,
+        _ => ?,
+    }
+}
+
+fn refused(args: app.SyncArgs) -> bool needs { rpc.Transport, std.sys.Clock, std.sys.Fs } fails { rpc.Error, storage.Error } {
+    try {
+        let _ = run_sync(args)?
+        false
+    } catch {
+        storage.Error.Checkpoint { .. } => true,
+        _ => ?,
+    }
+}
+
+fn check_stream_and_resume(format: storage.Format, out: str, whole: str, mark: str)
+    needs { std.sys.Clock, std.sys.Fs } fails { rpc.Error, storage.Error, std.sys.IoError, std.Malformed } {
+    provide { DiesAfter(100) } {
+        let report = run_sync(args_for(whole, format))?
+        assert report.rows == 5
+    }
+    provide { DiesAfter(11) } {
+        assert interrupted(resumable(out, format, mark))?
+    }
+    assert std.sys.Fs.read_text(mark)?.starts_with("11\n")
+    // A crash after the append but before the checkpoint leaves a tail that must not survive.
+    let torn = std.sys.Fs.read_text(out)?
+    torn.push("half a row")
+    std.sys.Fs.write(out, std.bytes.of_str(torn))?
+    provide { DiesAfter(100) } {
+        let report = run_sync(resumable(out, format, mark))?
+        assert report.blocks == 3
+        assert report.rows == 3
+    }
+    assert std.sys.Fs.read_text(out)? == std.sys.Fs.read_text(whole)?
+    assert std.sys.Fs.read_text(mark)?.starts_with("14\n")
+    provide { DeadNode() } {
+        let again = run_sync(resumable(out, format, mark))?
+        assert again.blocks == 0 && again.rows == 0
+    }
+    assert std.sys.Fs.read_text(out)? == std.sys.Fs.read_text(whole)?
+}
+
+test "jsonl streams by chunk and resumes without duplicates" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
+        check_stream_and_resume(storage.Format.Jsonl, "out.jsonl", "whole.jsonl", "mark")?
+        assert std.sys.Fs.read_text("out.jsonl")?.lines().len() == 5
+    }
+}
+
+test "csv writes its header once across chunks and resume" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
+        check_stream_and_resume(storage.Format.Csv, "out.csv", "whole.csv", "mark")?
+        let lines = std.sys.Fs.read_text("out.csv")?.lines()
+        assert lines.len() == 6
+        assert lines[0].starts_with("block_number,")
+        for i in 1..lines.len() { assert !lines[i].starts_with("block_number,") }
+    }
+}
+
+test "sqlite commits per chunk and resumes without duplicates" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("nbm4")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = std.path.join(dir.path(), "out.db")
+        let mark = std.path.join(dir.path(), "mark")
+        provide { std.sys.Clock.Fixed } {
+            provide { DiesAfter(11) } {
+                assert interrupted(resumable(path, storage.Format.Sqlite, mark))?
+            }
+            assert sqlite_rows(path)? == 2
+            provide { DiesAfter(100) } {
+                let report = run_sync(resumable(path, storage.Format.Sqlite, mark))?
+                assert report.rows == 3
+            }
+            provide { DeadNode() } {
+                let again = run_sync(resumable(path, storage.Format.Sqlite, mark))?
+                assert again.blocks == 0
+            }
+        }
+        assert sqlite_rows(path)? == 5
+    }
+}
+
+fn sqlite_rows(path: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    db.query("SELECT block_number FROM transfer")?.len()
+}
+
+test "a checkpoint is refused when it does not match the output or the job" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, DiesAfter(100) } {
+        let args = resumable("out.jsonl", storage.Format.Jsonl, "mark")
+        let _ = run_sync(args)?
+        let other = resumable("out.jsonl", storage.Format.Jsonl, "mark")
+        other.from_block = 9
+        assert refused(other)?
+        std.sys.Fs.write("out.jsonl", std.bytes.of_str("short"))?
+        assert refused(resumable("out.jsonl", storage.Format.Jsonl, "mark"))?
+        std.sys.Fs.write("mark", std.bytes.of_str("nonsense"))?
+        assert refused(resumable("out.jsonl", storage.Format.Jsonl, "mark"))?
+    }
+}
+
+test "--checkpoint parses and may not be the output" {
+    let line = sync_line()
+    line.push("--checkpoint")
+    line.push("mark")
+    let .Sync(args) = app.parse_args(line.view_of())? else {
+        assert false
+        return
+    }
+    assert args.checkpoint == .Some("mark")
+    line[line.len() - 1] = "o"
+    assert usage_of(line.view_of()) == "--checkpoint and --out must differ"
+}
+
 fn usage_of(args: [str]) -> str {
     try {
         let _ = app.parse_args(args)?
