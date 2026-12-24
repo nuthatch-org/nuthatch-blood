@@ -1,7 +1,7 @@
 # Design
 
 ## Architecture
-- `src/evm/`: fixed-width types (`U256`, `Address`, `B256`), hex codec, ABI word decoder, and event log kernels. Zero-allocation hot paths where Blood's ownership model permits.
+- `src/types.blood`, `src/hex.blood`, `src/abi.blood` (namespace `evm`): fixed-width types, strict hex codec, ABI word and event log decoders. A successful log decode does not heap-allocate.
 - `src/rpc/` (M2): JSON-RPC client, batching, endpoint health scoring, and reorg detection.
 - `src/store/` (M3): columnar storage bridge to `burrmill` / `burrmill-blood`.
 - `bench/`: reproducible corpus benchmarks (`n=10` release medians, cold + warm, peak RSS).

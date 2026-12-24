@@ -1,0 +1,102 @@
+namespace evm
+
+/// 256-bit unsigned integer. `w3` holds the most significant 64 bits.
+@derive(Copy, Eq)
+pub struct U256 { w3: u64, w2: u64, w1: u64, w0: u64 }
+
+/// Two's complement `int256`.
+@derive(Copy, Eq)
+pub struct I256 { bits: U256 }
+
+@derive(Copy, Eq)
+pub struct Address { bytes: [u8; 20] }
+
+@derive(Copy, Eq)
+pub struct B256 { bytes: [u8; 32] }
+
+/// An untrusted EVM log, as emitted by `address`.
+pub struct Log { address: Address, topics: Vec<B256>, data: Vec<u8> }
+
+pub const U256_ZERO: U256 = U256 { w3: 0, w2: 0, w1: 0, w0: 0 }
+pub const U256_MAX: U256 = U256 {
+    w3: 0xffff_ffff_ffff_ffff,
+    w2: 0xffff_ffff_ffff_ffff,
+    w1: 0xffff_ffff_ffff_ffff,
+    w0: 0xffff_ffff_ffff_ffff,
+}
+
+pub fn U256.from_u64(v: u64) -> U256 { U256 { w3: 0, w2: 0, w1: 0, w0: v } }
+
+/// The 32-byte big-endian ABI word starting at `at`. Traps if `d` is too short.
+pub fn U256.from_word(d: [u8], at: u64) -> U256 {
+    U256 { w3: be_u64(d, at), w2: be_u64(d, at + 8), w1: be_u64(d, at + 16), w0: be_u64(d, at + 24) }
+}
+
+fn be_u64(d: [u8], at: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..8u64 {
+        v = (v << 8) | d[at + i].to_u64()
+    }
+    v
+}
+
+/// Two's complement negation; wraps, so zero maps to zero.
+@overflow(wrap)
+pub fn U256.negated(v: U256) -> U256 {
+    let w0 = (v.w0 ^ U256_MAX.w0) + 1
+    let c0: u64 = if w0 == 0 { 1 } else { 0 }
+    let w1 = (v.w1 ^ U256_MAX.w0) + c0
+    let c1: u64 = if c0 == 1 && w1 == 0 { 1 } else { 0 }
+    let w2 = (v.w2 ^ U256_MAX.w0) + c1
+    let c2: u64 = if c1 == 1 && w2 == 0 { 1 } else { 0 }
+    U256 { w3: (v.w3 ^ U256_MAX.w0) + c2, w2, w1, w0 }
+}
+
+/// Appends the decimal form, matching how Rust Nuthatch renders integers.
+pub fn U256.push_decimal(v: U256, mut out: str) {
+    // Long division by 10 over 32-bit limbs, so `rem << 32 | limb` cannot overflow.
+    let limbs: [u64; 8] = [
+        v.w3 >> 32, v.w3 & 0xffff_ffff, v.w2 >> 32, v.w2 & 0xffff_ffff,
+        v.w1 >> 32, v.w1 & 0xffff_ffff, v.w0 >> 32, v.w0 & 0xffff_ffff,
+    ]
+    let digits: [u8; 78] = [0; 78]
+    let n: u64 = 0
+    loop {
+        let rem: u64 = 0
+        let rest: u64 = 0
+        for i in 0..8u64 {
+            let cur = (rem << 32) | limbs[i]
+            limbs[i] = cur / 10
+            rem = cur % 10
+            rest = rest | limbs[i]
+        }
+        digits[n] = rem.to_u8()
+        n = n + 1
+        if rest == 0 { break }
+    }
+    for i in 0..n {
+        std.text.push_u64(mut out, digits[n - 1 - i].to_u64())
+    }
+}
+
+pub fn U256.to_decimal(v: U256) -> str {
+    let out = ""
+    v.push_decimal(mut out)
+    out
+}
+
+pub fn I256.from_bits(bits: U256) -> I256 { I256 { bits } }
+
+pub fn I256.is_negative(v: I256) -> bool { (v.bits.w3 >> 63) == 1 }
+
+/// Absolute value; exact for `int256` minimum because the result is unsigned.
+pub fn I256.magnitude(v: I256) -> U256 {
+    if v.is_negative() { v.bits.negated() } else { v.bits }
+}
+
+pub fn I256.to_decimal(v: I256) -> str {
+    let out = ""
+    if v.is_negative() { out.push("-") }
+    v.magnitude().push_decimal(mut out)
+    out
+}

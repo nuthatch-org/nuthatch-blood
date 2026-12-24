@@ -1,0 +1,146 @@
+namespace evm
+
+/// Synthetic: no V1 `OrderFilled` log was reachable. Words were encoded by `cast abi-encode`.
+test "synthetic V1 order filled" {
+    let log = log_of(EMITTER, [ORDER_FILLED_HEX, ORDER_HASH, A, B], "0x00000000000000000000000000000000000000000000000000000000000000009dae480511c4c0cb5d6c7937924c1db5be221e758b7135fec2a1977a1c130af300000000000000000000000000000000000000000000000000000000031975000000000000000000000000000000000000000000000000000000000005f5e100ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")?
+    let got = decode_order_filled(log)?
+    assert got.order_hash.to_hex() == ORDER_HASH
+    assert got.maker.to_hex() == "0x1111111111111111111111111111111111111111"
+    assert got.taker.to_hex() == "0x2222222222222222222222222222222222222222"
+    assert got.maker_asset_id.to_decimal() == "0"
+    assert got.taker_asset_id.to_decimal() == "71321045679252212594626385532706912750332728571942532289631379312455583992563"
+    assert got.maker_amount_filled.to_decimal() == "52000000"
+    assert got.taker_amount_filled.to_decimal() == "100000000"
+    assert got.fee == U256_MAX
+    assert got.fee.to_decimal() == "115792089237316195423570985008687907853269984665640564039457584007913129639935"
+}
+
+test "swap at the limits of every width" {
+    let got = decode_uniswap_v3_swap(log_of(EMITTER, [SWAP_HEX, A, B], "0x80000000000000000000000000000000000000000000000000000000000000007fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff000000000000000000000000ffffffffffffffffffffffffffffffffffffffff00000000000000000000000000000000ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff800000")?)?
+    assert got.amount0.to_decimal() == "-57896044618658097711785492504343953926634992332820282019728792003956564819968"
+    assert got.amount1.to_decimal() == "57896044618658097711785492504343953926634992332820282019728792003956564819967"
+    assert got.sqrt_price_x96.to_decimal() == "1461501637330902918203684832716283019655932542975"
+    assert got.liquidity.to_decimal() == "340282366920938463463374607431768211455"
+    assert got.tick == -8388608
+}
+
+test "max uint256 transfer" {
+    let got = decode_transfer(log_of(EMITTER, [TRANSFER_HEX, A, B], "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")?)?
+    assert got.value == U256_MAX
+}
+
+test "transfer truncated by one byte" {
+    let log = log_of(EMITTER, [TRANSFER_HEX, A, B], "0x00000000000000000000000000000000000000000000000000000000000000")?
+    assert (try decode_transfer(log)) is .Err(.WrongDataLength { expected: 32, got: 31 })
+}
+
+test "transfer empty data" {
+    let log = log_of(EMITTER, [TRANSFER_HEX, A, B], "0x")?
+    assert (try decode_transfer(log)) is .Err(.WrongDataLength { got: 0, .. })
+}
+
+test "transfer trailing word" {
+    let log = log_of(EMITTER, [TRANSFER_HEX, A, B], "0x00000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000")?
+    assert (try decode_transfer(log)) is .Err(.WrongDataLength { got: 64, .. })
+}
+
+test "transfer wrong topic0" {
+    let log = log_of(EMITTER, [SWAP_HEX, A, B], "0x0000000000000000000000000000000000000000000000000000000000000001")?
+    assert (try decode_transfer(log)) is .Err(.WrongTopic0)
+}
+
+test "erc721 transfer is refused" {
+    let log = log_of(EMITTER, [TRANSFER_HEX, A, B, ORDER_HASH], "0x")?
+    assert (try decode_transfer(log)) is .Err(.WrongTopicCount { expected: 3, got: 4 })
+}
+
+test "dirty from padding" {
+    let log = log_of(EMITTER, [TRANSFER_HEX, ORDER_HASH, B], "0x0000000000000000000000000000000000000000000000000000000000000001")?
+    assert (try decode_transfer(log)) is .Err(.DirtyWord { .. })
+}
+
+test "dirty to padding" {
+    let log = log_of(EMITTER, [TRANSFER_HEX, A, ORDER_HASH], "0x0000000000000000000000000000000000000000000000000000000000000001")?
+    assert (try decode_transfer(log)) is .Err(.DirtyWord { .. })
+}
+
+test "sqrtPriceX96 above uint160" {
+    let log = log_of(EMITTER, [SWAP_HEX, A, B], "0x0000000000000000000000000000000000000000000000000000000000000001ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff000000000000000000000001000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000")?
+    assert (try decode_uniswap_v3_swap(log)) is .Err(.DirtyWord { .. })
+}
+
+test "liquidity above uint128" {
+    let log = log_of(EMITTER, [SWAP_HEX, A, B], "0x0000000000000000000000000000000000000000000000000000000000000001ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000001000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")?
+    assert (try decode_uniswap_v3_swap(log)) is .Err(.DirtyWord { .. })
+}
+
+test "tick above int24" {
+    let log = log_of(EMITTER, [SWAP_HEX, A, B], "0x0000000000000000000000000000000000000000000000000000000000000001ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000800000")?
+    assert (try decode_uniswap_v3_swap(log)) is .Err(.DirtyWord { .. })
+}
+
+test "tick below int24" {
+    let log = log_of(EMITTER, [SWAP_HEX, A, B], "0x0000000000000000000000000000000000000000000000000000000000000001ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff00000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000001ffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7fffff")?
+    assert (try decode_uniswap_v3_swap(log)) is .Err(.DirtyWord { .. })
+}
+
+test "tick with broken sign extension" {
+    let log = log_of(EMITTER, [SWAP_HEX, A, B], "0x0000000000000000000000000000000000000000000000000000000000000001ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff0000000000000000000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000000000000000000000000100ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")?
+    assert (try decode_uniswap_v3_swap(log)) is .Err(.DirtyWord { .. })
+}
+
+test "swap truncated" {
+    let log = log_of(EMITTER, [SWAP_HEX, A, B], "0x0000000000000000000000000000000000000000000000000000000000000001ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff00000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000001")?
+    assert (try decode_uniswap_v3_swap(log)) is .Err(.WrongDataLength { expected: 160, got: 128 })
+}
+
+test "order filled truncated" {
+    let log = log_of(EMITTER, [ORDER_FILLED_HEX, ORDER_HASH, A, B], "0x0000000000000000000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000030000000000000000000000000000000000000000000000000000000000000004")?
+    assert (try decode_order_filled(log)) is .Err(.WrongDataLength { .. })
+}
+
+test "order filled missing topic" {
+    let log = log_of(EMITTER, [ORDER_FILLED_HEX, ORDER_HASH, A], "0x00000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000002000000000000000000000000000000000000000000000000000000000000000300000000000000000000000000000000000000000000000000000000000000040000000000000000000000000000000000000000000000000000000000000005")?
+    assert (try decode_order_filled(log)) is .Err(.WrongTopicCount { expected: 4, got: 3 })
+}
+
+test "no topics at all" {
+    let log = log_of(EMITTER, [], "0x")?
+    assert (try decode_log(log)) is .Err(.WrongTopic0)
+}
+
+test "batch keeps order and isolates failures" {
+    let logs: Vec<Log> = Vec.new()
+    logs.push(log_of(EMITTER, [TRANSFER_HEX, A, B], "0x0000000000000000000000000000000000000000000000000000000000000007")?)
+    logs.push(log_of(EMITTER, [ORDER_HASH], "0x")?)
+    logs.push(log_of(EMITTER, [SWAP_HEX, A, B], "0x0000000000000000000000000000000000000000000000000000000000000001ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff00000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000001ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")?)
+    logs.push(log_of(EMITTER, [ORDER_FILLED_HEX, ORDER_HASH, A, B], "0x00000000000000000000000000000000000000000000000000000000000000009dae480511c4c0cb5d6c7937924c1db5be221e758b7135fec2a1977a1c130af300000000000000000000000000000000000000000000000000000000031975000000000000000000000000000000000000000000000000000000000005f5e100ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")?)
+    let out = decode_batch(logs)
+    assert out.len() == 4
+    assert out[0] is .Ok(.Transfer(_))
+    assert out[1] is .Err(.WrongTopic0)
+    assert out[2] is .Ok(.UniswapV3Swap(_))
+    assert out[3] is .Ok(.OrderFilled(_))
+}
+
+fn keccak(signature: str) -> B256 {
+    let h = std.crypto.Keccak256.new()
+    h.update(std.bytes.of_str(signature))
+    B256 { bytes: h.finish() }
+}
+
+test "topic0 constants are the keccak of their signatures" {
+    assert TRANSFER_TOPIC0 == keccak("Transfer(address,address,uint256)")
+    assert UNISWAP_V3_SWAP_TOPIC0 == keccak("Swap(address,address,int256,int256,uint160,uint128,int24)")
+    assert ORDER_FILLED_TOPIC0 == keccak("OrderFilled(bytes32,address,address,uint256,uint256,uint256,uint256,uint256)")
+}
+
+@budget(max_heap_allocs: 0)
+fn decode_without_allocating(log: Log) -> () fails { AbiError } {
+    let _ = decode_log(log)?
+}
+
+test "decoding a log does not allocate" {
+    let log = log_of(EMITTER, [SWAP_HEX, A, B], "0x80000000000000000000000000000000000000000000000000000000000000007fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff000000000000000000000000ffffffffffffffffffffffffffffffffffffffff00000000000000000000000000000000ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff800000")?
+    decode_without_allocating(log)?
+}

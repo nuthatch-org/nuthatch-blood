@@ -1,0 +1,39 @@
+namespace evm
+
+test "prefixed and bare decode alike" {
+    let want: Vec<u8> = [0x00, 0xab, 0xff]
+    assert hex_decode("0x00abff")? == want
+    assert hex_decode("00ABfF")? == want
+    assert hex_encode(want) == "0x00abff"
+}
+
+test "empty inputs" {
+    assert hex_decode("")?.len() == 0
+    assert hex_decode("0x")?.len() == 0
+}
+
+test "odd length is rejected" {
+    assert (try hex_decode("0x1")) is .Err(.OddLength { len: 1 })
+    assert (try hex_decode("abc")) is .Err(.OddLength { len: 3 })
+}
+
+test "invalid characters report their offset" {
+    assert (try hex_decode("0xzz")) is .Err(.InvalidChar { at: 2 })
+    assert (try hex_decode("0x0g")) is .Err(.InvalidChar { at: 3 })
+    assert (try hex_decode("0X00")) is .Err(.InvalidChar { at: 1 })
+    assert (try hex_decode("0x0x")) is .Err(.InvalidChar { at: 3 })
+    assert (try hex_decode(" 0")) is .Err(.InvalidChar { at: 0 })
+    assert (try hex_decode("é")) is .Err(.InvalidChar { at: 0 })
+}
+
+test "fixed widths are enforced" {
+    assert (try Address.from_hex("0x00")) is .Err(.WrongLength { expected: 20, got: 1 })
+    assert (try B256.from_hex("0x")) is .Err(.WrongLength { expected: 32, got: 0 })
+}
+
+test "arbitrary bytes round trip" (seed: u64, mut t: std.Tape) {
+    let d: Vec<u8> = Vec.new()
+    let n = t.draw<u64>() % 80
+    for _ in 0..n { d.push(t.draw<u8>()) }
+    assert hex_decode(hex_encode(d))? == d
+}

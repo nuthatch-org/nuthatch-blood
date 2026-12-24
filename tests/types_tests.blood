@@ -1,0 +1,35 @@
+namespace evm
+
+test "decimal boundaries" {
+    assert U256_ZERO.to_decimal() == "0"
+    assert U256.from_u64(10).to_decimal() == "10"
+    assert U256 { w3: 0, w2: 0, w1: 1, w0: 0 }.to_decimal() == "18446744073709551616"
+    assert I256.from_bits(U256_MAX).to_decimal() == "-1"
+    assert I256.from_bits(U256_ZERO).to_decimal() == "0"
+}
+
+test "negation carries across limbs" {
+    let two_64 = U256 { w3: 0, w2: 0, w1: 1, w0: 0 }
+    assert two_64.negated() == U256 { w3: U256_MAX.w0, w2: U256_MAX.w0, w1: U256_MAX.w0, w0: 0 }
+    assert two_64.negated().negated() == two_64
+    assert U256_ZERO.negated() == U256_ZERO
+}
+
+test "decoders never trap on arbitrary input" (seed: u64, mut t: std.Tape) {
+    let topics: Vec<B256> = Vec.new()
+    let kind = t.draw<u64>() % 4
+    let first = if kind == 0 { TRANSFER_TOPIC0 } else if kind == 1 { UNISWAP_V3_SWAP_TOPIC0 } else { ORDER_FILLED_TOPIC0 }
+    topics.push(first)
+    for _ in 0..t.draw<u64>() % 5 {
+        let b: u8 = if t.draw<bool>() { 0 } else { t.draw<u8>() }
+        topics.push(B256 { bytes: [b; 32] })
+    }
+    let data: Vec<u8> = Vec.new()
+    // Whole words most of the time, so the run gets past the length check.
+    let len = if t.draw<bool>() { (t.draw<u64>() % 7) * 32 } else { t.draw<u64>() % 200 }
+    let fill = t.draw<u8>()
+    for _ in 0..len { data.push(fill) }
+    let logs: Vec<Log> = Vec.new()
+    logs.push(Log { address: Address { bytes: [0; 20] }, topics, data })
+    assert decode_batch(logs).len() == 1
+}

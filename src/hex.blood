@@ -1,0 +1,56 @@
+namespace evm
+
+@derive(Copy)
+pub enum HexError {
+    OddLength { len: u64 },
+    /// `at` is the byte offset in the input, prefix included.
+    InvalidChar { at: u64 },
+    WrongLength { expected: u64, got: u64 },
+}
+
+/// Decodes `0x`-prefixed or bare hex. `""` and `"0x"` are empty. No whitespace, no `0X`.
+pub fn hex_decode(s: str) -> Vec<u8> fails { HexError } {
+    let start: u64 = if s.starts_with("0x") { 2 } else { 0 }
+    let digits = s.len() - start
+    if digits % 2 != 0 { fail HexError.OddLength { len: digits } }
+    let out: Vec<u8> = Vec.with_capacity(digits / 2)
+    for i in 0..digits / 2 {
+        let at = start + i * 2
+        let hi = nibble(s, at)?
+        let lo = nibble(s, at + 1)?
+        out.push((hi << 4) | lo)
+    }
+    out
+}
+
+fn nibble(s: str, at: u64) -> u8 fails { HexError } {
+    let .Some(n) = std.enc.hex_nibble(s.byte(at)) else { fail HexError.InvalidChar { at } }
+    n
+}
+
+/// Lowercase, `0x`-prefixed.
+pub fn hex_encode(d: [u8]) -> str {
+    let out = "0x"
+    out.push(std.enc.hex_str(d))
+    out
+}
+
+pub fn Address.from_hex(s: str) -> Address fails { HexError } {
+    let raw = hex_decode(s)?
+    if raw.len() != 20 { fail HexError.WrongLength { expected: 20, got: raw.len() } }
+    let bytes: [u8; 20] = [0; 20]
+    for i in 0..20u64 { bytes[i] = raw[i] }
+    Address { bytes }
+}
+
+pub fn Address.to_hex(a: Address) -> str { hex_encode(a.bytes) }
+
+pub fn B256.from_hex(s: str) -> B256 fails { HexError } {
+    let raw = hex_decode(s)?
+    if raw.len() != 32 { fail HexError.WrongLength { expected: 32, got: raw.len() } }
+    let bytes: [u8; 32] = [0; 32]
+    for i in 0..32u64 { bytes[i] = raw[i] }
+    B256 { bytes }
+}
+
+pub fn B256.to_hex(h: B256) -> str { hex_encode(h.bytes) }
