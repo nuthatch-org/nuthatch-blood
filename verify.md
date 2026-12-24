@@ -24,7 +24,7 @@ blood test
 blood check
 blood lint
 ```
-Expected: `blood 0.0.22`; `test`, `check` and `lint` exit 0; `test` reports `passed=74 failed=0 refused=0`.
+Expected: `blood 0.0.22`; `test`, `check` and `lint` exit 0; `test` reports `passed=75 failed=0 refused=0`.
 One `test` command covers M1 (types, hex, ABI), M2 (RPC, ingestion) and M3 (storage, CLI, offline sync) and M4 (chunked writes, checkpoint resume). No test needs the network; the live M2 test skips unless `GRAPHOPS_RPC_URL` or `RPC_URL` is set.
 
 `lint` prints advice-level findings from dependencies. `blood-lint.json` turns off `unwired_export`: with a program entry it flags library functions that only tests call, and 0.0.22 cannot scope the allowance to one function.
@@ -67,6 +67,8 @@ done
 cmp $OUT/usdc.jsonl $OUT/resumed.jsonl
 ```
 Expected: the last run prints `blocks=0 ... rows=0` and `cmp` exits 0.
+
+For a `kill -9` check, background the built binary itself. Backgrounding a shell function makes `$!` the wrapper shell, so the sync survives the kill and writes alongside the resumed run.
 
 Not proven by the sections above:
 - Parity with the Rust Nuthatch decoder itself; no Rust oracle run exists yet.

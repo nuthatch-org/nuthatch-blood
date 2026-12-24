@@ -298,6 +298,42 @@ fn sqlite_rows(path: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
     db.query("SELECT block_number FROM transfer")?.len()
 }
 
+/// Stands in for a process killed after a chunk was appended but before its checkpoint was saved.
+fn check_dirty_tail(format: storage.Format, out: str, whole: str, mark: str, lines: u64)
+    needs { std.sys.Clock, std.sys.Fs } fails { rpc.Error, storage.Error, std.sys.IoError, std.Malformed } {
+    provide { DiesAfter(100) } {
+        let _ = run_sync(args_for(whole, format))?
+    }
+    provide { DiesAfter(11) } {
+        assert interrupted(resumable(out, format, mark))?
+    }
+    let .Some(saved) = storage.load_checkpoint(mark)? else {
+        assert false
+        return
+    }
+    let clean = std.sys.Fs.read_text(out)?
+    // Complete rows of the next chunk, exactly as the run would have written them.
+    let tail: Vec<storage.Row> = [sample_row("0x0"), sample_row("0x1")]
+    let dirty = storage.append(out, format, storage.Kind.Transfer, tail.view_of())?
+    assert dirty > saved.bytes
+    storage.rewind(out, format, saved.bytes)?
+    assert std.sys.Fs.read_text(out)? == clean
+    let _ = storage.append(out, format, storage.Kind.Transfer, tail.view_of())?
+    provide { DiesAfter(100) } {
+        let _ = run_sync(resumable(out, format, mark))?
+    }
+    let resumed = std.sys.Fs.read_text(out)?
+    assert resumed.lines().len() == lines
+    assert resumed == std.sys.Fs.read_text(whole)?
+}
+
+test "resume truncates whole rows written after the checkpoint" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
+        check_dirty_tail(storage.Format.Jsonl, "out.jsonl", "whole.jsonl", "mark.jsonl", 5)?
+        check_dirty_tail(storage.Format.Csv, "out.csv", "whole.csv", "mark.csv", 6)?
+    }
+}
+
 test "a checkpoint is refused when it does not match the output or the job" {
     provide { std.sys.Clock.Fixed, std.sys.MemFs, DiesAfter(100) } {
         let args = resumable("out.jsonl", storage.Format.Jsonl, "mark")
